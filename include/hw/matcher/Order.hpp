@@ -39,6 +39,8 @@ struct Order {
   }
 
   void cancel() noexcept { status = OrderStatus::Canceled; }
+
+  friend bool operator == (const Order &, const Order &) = default;
 };
 
 }

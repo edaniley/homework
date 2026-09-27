@@ -32,4 +32,5 @@ include_directories(SYSTEM ${Boost_INCLUDE_DIRS})
 
 enable_testing()
 add_subdirectory(src)
+add_subdirectory(test)
 

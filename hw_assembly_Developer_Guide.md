@@ -1,7 +1,7 @@
-# lattice::assembly Developer Guide
+# hw::assembly Developer Guide
 
 ## 1. Overview
-`lattice::assembly` is a high-performance C++ application framework designed for low-latency systems. It provides a structured way to build applications composed of decoupled components that communicate via ring buffers (Ethers) and are executed by pinned threads (Dispatchers).
+`hw::assembly` is a high-performance C++ application framework designed for low-latency systems. It provides a structured way to build applications composed of decoupled components that communicate via ring buffers (Ethers) and are executed by pinned threads (Dispatchers).
 
 ## 2. Core Concepts
 
