@@ -680,3 +680,127 @@ BOOST_AUTO_TEST_CASE(RandomizedInvariants) {
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+// ============================================================================ capacity and retention
+
+BOOST_AUTO_TEST_SUITE(EngineCapacityTests)
+
+BOOST_AUTO_TEST_CASE(OrderPoolFullOfRestingOrdersRejects) {
+  MatchingEngine engine(EngineConfig{.symbol = "BTC", .maxOrders = 2, .maxLevels = 8});
+  Recorder rec;
+  engine.process(limit(1, 1, BUY, 100, 1), rec);
+  engine.process(limit(2, 1, SELL, 110, 1), rec);
+  rec.clear();
+  engine.process(limit(3, 2, BUY, 99, 1), rec);
+  BOOST_REQUIRE_EQUAL(rec.events.size(), 1u);
+  BOOST_CHECK_EQUAL(rec.at<OrderRejected>(0).reason, RejectReason::CapacityExceeded);
+  BOOST_CHECK(!engine.status(3));                              // not stored
+  BOOST_CHECK_EQUAL(engine.book().orderCount(), 2u);
+
+  rec.clear();
+  engine.process(CancelOrder{1}, rec);                          // #1 retired, pool slot reusable
+  engine.process(limit(3, 2, BUY, 99, 1), rec);
+  BOOST_CHECK(rec.is<OrderAccepted>(1));
+  BOOST_CHECK(!engine.status(1));                              // evicted to make room
+  BOOST_CHECK(engine.status(3));
+}
+
+BOOST_AUTO_TEST_CASE(InvalidOrderOnFullPoolKeepsItsReason) {
+  MatchingEngine engine(EngineConfig{.symbol = "BTC", .maxOrders = 1, .maxLevels = 8});
+  Recorder rec;
+  engine.process(limit(1, 1, BUY, 100, 1), rec);
+  rec.clear();
+  engine.process(limit(2, 1, BUY, 100, 0), rec);
+  BOOST_CHECK_EQUAL(rec.at<OrderRejected>(0).reason, RejectReason::InvalidSize);
+}
+
+BOOST_AUTO_TEST_CASE(RetentionEvictsOldestFinished) {
+  MatchingEngine engine(EngineConfig{.symbol = "BTC", .maxOrders = 16, .maxLevels = 8, .retainedOrders = 2});
+  Recorder rec;
+  for (OrderId id = 1; id <= 3; ++id) engine.process(limit(id, 1, BUY, 100, 1, IOC), rec);   // canceled: finished
+  BOOST_CHECK_EQUAL(engine.retainedCount(), 2u);
+  BOOST_CHECK(!engine.status(1));
+  BOOST_CHECK_EQUAL(engine.status(2)->status, OrderStatus::Canceled);
+  BOOST_CHECK_EQUAL(engine.status(3)->status, OrderStatus::Canceled);
+  rec.clear();
+  engine.process(limit(1, 1, BUY, 100, 1), rec);                // evicted id may be reused
+  BOOST_CHECK(rec.is<OrderAccepted>(0));
+  rec.clear();
+  engine.process(limit(2, 1, BUY, 100, 1), rec);                // retained id still a duplicate
+  BOOST_CHECK_EQUAL(rec.at<OrderRejected>(0).reason, RejectReason::DuplicateOrderId);
+}
+
+BOOST_AUTO_TEST_CASE(ZeroRetentionForgetsFinishedOrders) {
+  MatchingEngine engine(EngineConfig{.symbol = "BTC", .maxOrders = 8, .maxLevels = 8, .retainedOrders = 0});
+  Recorder rec;
+  engine.process(limit(1, 1, SELL, 100, 5), rec);
+  engine.process(limit(2, 2, BUY, 100, 3), rec);                // #2 filled, #1 partially
+  BOOST_CHECK(!engine.status(2));
+  BOOST_CHECK_EQUAL(engine.status(1)->filled, 3);               // resting orders always known
+  BOOST_CHECK_EQUAL(engine.retainedCount(), 0u);
+  BOOST_CHECK_EQUAL(engine.orderPool().inUse(), 1u);
+  rec.clear();
+  engine.process(CancelOrder{1}, rec);
+  BOOST_CHECK_EQUAL(rec.at<OrderCanceled>(0).remaining, 2);    // event emitted before release
+  BOOST_CHECK_EQUAL(rec.at<OrderCanceled>(0).id, 1u);
+  BOOST_CHECK_EQUAL(engine.orderPool().inUse(), 0u);
+}
+
+BOOST_AUTO_TEST_CASE(LevelPoolFullCancelsRemainder) {
+  MatchingEngine engine(EngineConfig{.symbol = "BTC", .maxOrders = 16, .maxLevels = 2});
+  Recorder rec;
+  engine.process(limit(1, 1, BUY, 100, 1), rec);
+  engine.process(limit(2, 1, SELL, 110, 5), rec);
+  rec.clear();
+  engine.process(limit(3, 2, BUY, 101, 1), rec);                // would need a third level
+  BOOST_REQUIRE_EQUAL(rec.events.size(), 2u);
+  BOOST_CHECK(rec.is<OrderAccepted>(0));
+  BOOST_CHECK_EQUAL(rec.at<OrderCanceled>(1).reason, CancelReason::CapacityExceeded);
+  BOOST_CHECK_EQUAL(engine.status(3)->status, OrderStatus::Canceled);
+
+  rec.clear();
+  engine.process(limit(4, 2, BUY, 100, 1), rec);                // existing level: rests
+  BOOST_CHECK(rec.is<OrderRested>(1));
+
+  rec.clear();
+  engine.process(limit(5, 2, BUY, 120, 8), rec);                // trades 5 @110 (frees level), rests 3 @120
+  BOOST_REQUIRE_EQUAL(rec.events.size(), 3u);
+  BOOST_CHECK(rec.is<Trade>(1));
+  BOOST_CHECK_EQUAL(rec.at<OrderRested>(2).remaining, 3);
+}
+
+BOOST_AUTO_TEST_CASE(EngineDestructionWithLiveOrders) {
+  {
+    MatchingEngine engine(EngineConfig{.symbol = "BTC", .maxOrders = 64, .maxLevels = 16, .retainedOrders = 8});
+    Recorder rec;
+    for (const auto & req : randomRequests(5, 500)) engine.process(req, rec);
+    BOOST_CHECK_GT(engine.book().orderCount(), 0u);
+  }                                                              // asserts / ASan catch dangling links or leaks
+  BOOST_CHECK(true);
+}
+
+// Small pools under random load: capacity limits are hit constantly; accounting must stay exact
+BOOST_AUTO_TEST_CASE(RandomizedUnderCapacityPressure) {
+  for (size_t retained : {size_t(0), size_t(8), std::numeric_limits<size_t>::max()}) {
+    BOOST_TEST_CONTEXT("retained=" << retained) {
+      MatchingEngine engine(EngineConfig{.symbol = "BTC", .maxOrders = 64, .maxLevels = 12, .retainedOrders = retained});
+      size_t capacityRejects = 0, capacityCancels = 0;
+      for (const auto & req : randomRequests(77, 20000)) {
+        Recorder rec;
+        engine.process(req, rec);
+        for (auto & r : rec.all<OrderRejected>()) capacityRejects += r.reason == RejectReason::CapacityExceeded;
+        for (auto & c : rec.all<OrderCanceled>()) capacityCancels += c.reason == CancelReason::CapacityExceeded;
+        checkNotCrossed(engine);
+        BOOST_REQUIRE_EQUAL(engine.orderPool().inUse(), engine.book().orderCount() + engine.retainedCount());
+        BOOST_REQUIRE_LE(engine.orderPool().inUse(), 64u);
+        BOOST_REQUIRE_LE(engine.retainedCount(), retained);
+        BOOST_REQUIRE_LE(engine.book().levelCount(BUY) + engine.book().levelCount(SELL), 12u);
+      }
+      BOOST_CHECK_GT(capacityCancels, 0u);                      // level limit was exercised
+      if (retained == 0) BOOST_CHECK_GT(capacityRejects, 0u);   // order limit was exercised
+      BOOST_CHECK_EQUAL(engine.orderPool().fallbackCount(), 0u);
+    }
+  }
+}
+
+BOOST_AUTO_TEST_SUITE_END()

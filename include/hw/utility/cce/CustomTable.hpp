@@ -91,8 +91,9 @@ public:
       if (pool_idx == -1) [[unlikely]] {
         throw std::bad_alloc(); // No free slots in the pool
       }
-      // Allocate raw memory for a Type object from _pool_allocator
-      t = _pool_allocator.allocate(); // This gets a raw Type* from the pool
+      // Slot memory is addressed by pool_idx (see get() below), so construct in that
+      // exact block rather than whatever allocate() would hand out next.
+      t = _pool_allocator.get(static_cast<size_t>(pool_idx));
       _pool_allocator.construct(t); // Default construct Type (trivial for POD)
       t->init(static_cast<int>(arg)); // Initialize members using the provided argument
       

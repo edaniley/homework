@@ -79,6 +79,11 @@ BOOST_AUTO_TEST_CASE(ParseOtherCommands) {
   BOOST_CHECK_EQUAL(*cfg.symbol, "ETH");
   BOOST_CHECK(*cfg.selfTradePolicy == SelfTradePolicy::CancelBoth);
   BOOST_CHECK(*cfg.snapshot == SnapshotMode::Depth);
+  BOOST_CHECK(!cfg.maxOrders && !cfg.maxLevels && !cfg.retainedOrders);
+  const auto cap = std::get<ConfigCmd>(parseCommand(R"({"op":"config","max_orders":10,"max_levels":4,"retained_orders":0})"));
+  BOOST_CHECK_EQUAL(*cap.maxOrders, 10u);
+  BOOST_CHECK_EQUAL(*cap.maxLevels, 4u);
+  BOOST_CHECK_EQUAL(*cap.retainedOrders, 0u);
 }
 
 BOOST_AUTO_TEST_CASE(ParseErrors) {

@@ -8,7 +8,8 @@
 //       type defaults to "limit", tif to "gtc", decimals to 0; price is required for limit orders
 //   {"op":"cancel","id":1}
 //   {"op":"top"}   {"op":"depth","levels":5}   {"op":"status","id":1}
-//   {"op":"config","symbol":"BTC","stp":"cancel_oldest","snapshot":"top"}   (before any order)
+//   {"op":"config","symbol":"BTC","stp":"cancel_oldest","snapshot":"top",
+//    "max_orders":65536,"max_levels":4096,"retained_orders":1000}              (before any order)
 //
 // Output records: keys are always emitted in a fixed order so output is byte-for-byte reproducible.
 //
@@ -42,6 +43,9 @@ struct ConfigCmd {
   std::optional<std::string>     symbol;
   std::optional<SelfTradePolicy> selfTradePolicy;
   std::optional<SnapshotMode>    snapshot;
+  std::optional<size_t>          maxOrders;
+  std::optional<size_t>          maxLevels;
+  std::optional<size_t>          retainedOrders;
 };
 
 using Command = std::variant<NewOrder, CancelOrder, TopQuery, DepthQuery, StatusQuery, ConfigCmd>;
@@ -184,11 +188,14 @@ inline Command parseCommand(const bj::object & obj) {
     return StatusQuery{toUint("id", required(obj, "id"))};
   }
   if (op == "config") {
-    checkKeys(obj, {"op", "symbol", "stp", "snapshot"});
+    checkKeys(obj, {"op", "symbol", "stp", "snapshot", "max_orders", "max_levels", "retained_orders"});
     ConfigCmd cfg;
     if (auto v = find(obj, "symbol"))   cfg.symbol = std::string(toStr("symbol", *v));
     if (auto v = find(obj, "stp"))      cfg.selfTradePolicy = parseStp(toStr("stp", *v));
     if (auto v = find(obj, "snapshot")) cfg.snapshot = parseSnapshot(toStr("snapshot", *v));
+    if (auto v = find(obj, "max_orders"))      cfg.maxOrders = toUint("max_orders", *v);
+    if (auto v = find(obj, "max_levels"))      cfg.maxLevels = toUint("max_levels", *v);
+    if (auto v = find(obj, "retained_orders")) cfg.retainedOrders = toUint("retained_orders", *v);
     return cfg;
   }
   throw ParseError("unknown op '" + std::string(op) + "'");

@@ -1,14 +1,13 @@
 #pragma once
-#include <map>
-#include <string>
-#include <vector>
+#include <algorithm>
+#include <cassert>
 #include <limits>
 #include <optional>
-#include <cassert>
-#include <functional>
-#include <unordered_map>
+#include <string>
+#include <vector>
 #include <hw/matcher/Order.hpp>
 #include <hw/matcher/PriceLevel.hpp>
+#include <hw/utility/Allocator.hpp>
 
 namespace hw::matcher {
 
@@ -30,103 +29,100 @@ struct BookSnapshot {
 };
 
 //
-// Resting orders for a single market; price-time priority.
-// - Price levels in ordered maps: bids descending, asks ascending, so begin() is the best level.
-// - Order index (id -> level iterator) for O(1) lookup / cancel.
-// The book holds no matching logic; the engine drives it. Not thread safe.
-// Iteration order of the unordered index is never exposed, keeping outputs deterministic.
+// Resting orders for a single market; price-time priority. Heap-free after construction.
+//
+// - Each side is a std::vector<PriceLevel*> sorted from worst to best price, so the best level
+//   is back(): matching at the top and removing an emptied top level (pop_back) are O(1), and
+//   inserting a new level near the top shifts only a few pointers. Lookup is a binary search.
+// - Both vectors reserve 'maxLevels' at construction and there can never be more levels than
+//   the level pool holds, so they never reallocate.
+// - PriceLevel objects come from an AllocatorTrivial pool (ReturnNull): when all 'maxLevels'
+//   levels are in use, add() fails instead of allocating.
+// - Orders are NOT owned: the caller allocates them, the book links them into levels.
+// - Not thread safe.
 //
 class OrderBook {
-  using Bids = std::map<Price, PriceLevel, std::greater<Price>>;
-  using Asks = std::map<Price, PriceLevel, std::less<Price>>;
-
-  struct Locator {
-    Side                 side;
-    Price                price;
-    PriceLevel::iterator it;
-  };
-
-  // invokes fn with the map for 'side'; bids and asks differ in type (comparator)
-  template <typename Fn>
-  decltype(auto) withSide(Side side, Fn && fn) {
-    return side == Side::Buy ? fn(_bids) : fn(_asks);
-  }
-
-  template <typename Fn>
-  decltype(auto) withSide(Side side, Fn && fn) const {
-    return side == Side::Buy ? fn(_bids) : fn(_asks);
-  }
+  using Levels    = std::vector<PriceLevel *>;
+  using LevelPool = hw::utility::AllocatorTrivial<PriceLevel>;
 
 public:
-  explicit OrderBook(std::string symbol) : _symbol(std::move(symbol)) {}
+  static constexpr size_t DEFAULT_MAX_LEVELS = 4096;
+
+  explicit OrderBook(std::string symbol, size_t maxLevels = DEFAULT_MAX_LEVELS)
+    : _symbol(std::move(symbol)), _levelPool(maxLevels, hw::utility::PoolExhaustion::ReturnNull)
+  {
+    _bids.reserve(maxLevels);
+    _asks.reserve(maxLevels);
+  }
+
+  ~OrderBook() { clear([](Order &) {}); }
 
   OrderBook(const OrderBook &) = delete;
   OrderBook & operator = (const OrderBook &) = delete;
 
-  const std::string & symbol() const noexcept { return _symbol; }
+  const std::string & symbol()     const noexcept { return _symbol; }
+  size_t orderCount()              const noexcept { return _orderCount; }
+  size_t levelCount(Side side)     const noexcept { return levels(side).size(); }
+  size_t levelCapacity()           const noexcept { return _levelPool.capacity(); }
+  size_t freeLevels()              const noexcept { return _levelPool.available(); }
+  bool   empty(Side side)          const noexcept { return levels(side).empty(); }
 
-  size_t orderCount()        const noexcept { return _index.size(); }
-  bool   empty(Side side)    const noexcept { return withSide(side, [](auto & levels) { return levels.empty(); }); }
-  bool   contains(OrderId id) const noexcept { return _index.contains(id); }
-
-  const Order * find(OrderId id) const noexcept {
-    auto it = _index.find(id);
-    return it == _index.end() ? nullptr : &*it->second.it;
+  // rests a limit order at the back of its price level;
+  // returns false (book unchanged) if a new level is needed and the level pool is exhausted
+  bool add(Order & order) {
+    assert(order.type == OrderType::Limit && order.remaining() > 0 && !order.isResting());
+    Levels & side = levels(order.side);
+    auto pos = position(order.side, order.price);
+    PriceLevel * level = nullptr;
+    if (pos != side.end() && (*pos)->price() == order.price) {
+      level = *pos;
+    }
+    else {
+      level = _levelPool.create(order.price);
+      if (!level) [[unlikely]] return false;
+      assert(side.size() < side.capacity());
+      side.insert(pos, level);                   // within reserved capacity: no reallocation
+    }
+    level->append(order);
+    ++_orderCount;
+    return true;
   }
 
-  // rests a limit order at the back of its price level
-  void add(const Order & order) {
-    assert(order.type == OrderType::Limit && order.remaining() > 0 && !contains(order.id));
-    withSide(order.side, [&](auto & levels) {
-      auto [lvl, _] = levels.try_emplace(order.price, order.price);
-      auto it = lvl->second.append(order);
-      _index.emplace(order.id, Locator{order.side, order.price, it});
-    });
-  }
-
-  // removes a resting order (cancel); returns it, or nullopt if not resting
-  std::optional<Order> remove(OrderId id) {
-    auto idx = _index.find(id);
-    if (idx == _index.end()) return std::nullopt;
-    const Locator loc = idx->second;
-    _index.erase(idx);
-    return withSide(loc.side, [&](auto & levels) {
-      auto lvl = levels.find(loc.price);
-      assert(lvl != levels.end());
-      Order order = lvl->second.erase(loc.it);
-      if (lvl->second.empty()) levels.erase(lvl);
-      return std::optional<Order>(order);
-    });
+  // removes a resting order from the book (cancel / self-trade prevention)
+  void remove(Order & order) noexcept {
+    PriceLevel * level = order.level;
+    assert(level);
+    level->erase(order);
+    --_orderCount;
+    if (level->empty()) dropLevel(order.side, level);
   }
 
   // oldest order at the best price on 'side', or nullptr if the side is empty
+  Order * bestOrder(Side side) noexcept {
+    Levels & lv = levels(side);
+    return lv.empty() ? nullptr : &lv.back()->front();
+  }
   const Order * bestOrder(Side side) const noexcept {
-    return withSide(side, [](auto & levels) -> const Order * {
-      return levels.empty() ? nullptr : &levels.begin()->second.front();
-    });
+    const Levels & lv = levels(side);
+    return lv.empty() ? nullptr : &lv.back()->front();
   }
 
-  // fills the best order on 'side'; removes it (and its level) once fully filled
-  void fillBest(Side side, Quantity qty) {
-    withSide(side, [&](auto & levels) {
-      assert(!levels.empty());
-      auto lvl = levels.begin();
-      PriceLevel & level = lvl->second;
-      auto it = level.begin();
-      level.fill(it, qty);
-      if (it->remaining() == 0) {
-        _index.erase(it->id);
-        level.erase(it);
-        if (level.empty()) levels.erase(lvl);
-      }
-    });
+  // fills a resting order; a fully filled order is removed from the book (still owned by the caller)
+  void fill(Order & order, Quantity qty) noexcept {
+    PriceLevel * level = order.level;
+    assert(level);
+    level->fill(order, qty);
+    if (order.remaining() == 0) {
+      level->erase(order);
+      --_orderCount;
+      if (level->empty()) dropLevel(order.side, level);
+    }
   }
 
   std::optional<Price> bestPrice(Side side) const noexcept {
-    return withSide(side, [](auto & levels) -> std::optional<Price> {
-      if (levels.empty()) return std::nullopt;
-      return levels.begin()->first;
-    });
+    const Levels & lv = levels(side);
+    if (lv.empty()) return std::nullopt;
+    return lv.back()->price();
   }
 
   TopOfBook top() const {
@@ -134,36 +130,92 @@ public:
   }
 
   BookSnapshot depth(size_t maxLevels = std::numeric_limits<size_t>::max()) const {
-    return BookSnapshot{ levels(Side::Buy, maxLevels), levels(Side::Sell, maxLevels) };
+    return BookSnapshot{ snapshot(Side::Buy, maxLevels), snapshot(Side::Sell, maxLevels) };
+  }
+
+  // visits resting orders on 'side' in priority order (best price first, FIFO within a level)
+  template <typename Fn>
+  void forEachOrder(Side side, Fn && fn) const {
+    const Levels & lv = levels(side);
+    for (auto it = lv.rbegin(); it != lv.rend(); ++it) {
+      for (const Order & o : **it) fn(o);
+    }
+  }
+
+  // unlinks every resting order (passing each to onOrder, e.g. to free it) and frees all levels
+  template <typename Fn>
+  void clear(Fn && onOrder) {
+    for (Levels * lv : {&_bids, &_asks}) {
+      for (PriceLevel * level : *lv) {
+        while (!level->empty()) {
+          Order & o = level->front();
+          level->erase(o);
+          onOrder(o);
+        }
+        _levelPool.release(level);
+      }
+      lv->clear();
+    }
+    _orderCount = 0;
   }
 
 private:
+  Levels &       levels(Side side)       noexcept { return side == Side::Buy ? _bids : _asks; }
+  const Levels & levels(Side side) const noexcept { return side == Side::Buy ? _bids : _asks; }
+
+  // true if price 'a' has priority over price 'b' on 'side'
+  static bool better(Side side, const Price & a, const Price & b) noexcept {
+    return side == Side::Buy ? a > b : a < b;
+  }
+
+  // first level (in worst-to-best order) that is not worse than 'price'
+  Levels::iterator position(Side side, const Price & price) noexcept {
+    Levels & lv = levels(side);
+    // fast path: price at or better than the current best (most common near the top of book)
+    if (lv.empty() || better(side, price, lv.back()->price())) return lv.end();
+    if (lv.back()->price() == price) return lv.end() - 1;
+    return std::lower_bound(lv.begin(), lv.end(), price,
+      [side](const PriceLevel * level, const Price & p) { return better(side, p, level->price()); });
+  }
+
+  void dropLevel(Side side, PriceLevel * level) noexcept {
+    Levels & lv = levels(side);
+    if (lv.back() == level) {
+      lv.pop_back();                             // top of book: O(1)
+    }
+    else {
+      auto pos = position(side, level->price());
+      assert(pos != lv.end() && *pos == level);
+      lv.erase(pos);
+    }
+    _levelPool.release(level);
+  }
+
   static LevelInfo info(const PriceLevel & level) noexcept {
     return LevelInfo{ level.price(), level.totalQty(), level.orderCount() };
   }
 
   std::optional<LevelInfo> bestLevel(Side side) const {
-    return withSide(side, [](auto & levels) -> std::optional<LevelInfo> {
-      if (levels.empty()) return std::nullopt;
-      return info(levels.begin()->second);
-    });
+    const Levels & lv = levels(side);
+    if (lv.empty()) return std::nullopt;
+    return info(*lv.back());
   }
 
-  std::vector<LevelInfo> levels(Side side, size_t maxLevels) const {
-    return withSide(side, [&](auto & levels) {
-      std::vector<LevelInfo> result;
-      for (auto & [_, level] : levels) {
-        if (result.size() >= maxLevels) break;
-        result.push_back(info(level));
-      }
-      return result;
-    });
+  std::vector<LevelInfo> snapshot(Side side, size_t maxLevels) const {
+    const Levels & lv = levels(side);
+    std::vector<LevelInfo> result;
+    result.reserve(std::min(maxLevels, lv.size()));
+    for (auto it = lv.rbegin(); it != lv.rend() && result.size() < maxLevels; ++it) {
+      result.push_back(info(**it));
+    }
+    return result;
   }
 
-  std::string                          _symbol;
-  Bids                                 _bids;
-  Asks                                 _asks;
-  std::unordered_map<OrderId, Locator> _index;
+  std::string _symbol;
+  LevelPool   _levelPool;
+  Levels      _bids;          // worst (lowest) .. best (highest) at back
+  Levels      _asks;          // worst (highest) .. best (lowest) at back
+  size_t      _orderCount = 0;
 };
 
 }

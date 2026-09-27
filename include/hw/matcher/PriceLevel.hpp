@@ -1,21 +1,31 @@
 #pragma once
-#include <list>
 #include <cassert>
 #include <hw/matcher/Order.hpp>
+#include <hw/utility/DList.hpp>
 
 namespace hw::matcher {
 
 //
 // FIFO queue of resting orders at a single price.
-// std::list gives stable iterators, so the book can index orders for O(1) cancel.
+// - Orders are linked intrusively (Order::hook): append / erase are O(1), no allocation.
+// - Orders are not owned: the caller (engine) allocates and frees them.
+// - Tracks total resting quantity so aggregated book queries are O(1) per level.
+// - Not copyable or movable (orders point back at their level); allocate levels from a pool.
 //
 class PriceLevel {
 public:
-  using Queue          = std::list<Order>;
+  using Queue          = hw::utility::DList<Order, &Order::hook>;
   using iterator       = Queue::iterator;
   using const_iterator = Queue::const_iterator;
 
-  explicit PriceLevel(Price price) : _price(price) {}
+  explicit PriceLevel(Price price) noexcept : _price(price) {}
+  ~PriceLevel() {
+    for (Order & o : _orders) o.level = nullptr;
+    _orders.clear();
+  }
+
+  PriceLevel(const PriceLevel &) = delete;
+  PriceLevel & operator = (const PriceLevel &) = delete;
 
   Price    price()      const noexcept { return _price; }
   Quantity totalQty()   const noexcept { return _totalQty; }
@@ -26,24 +36,26 @@ public:
   const Order & front() const noexcept { assert(!empty()); return _orders.front(); }
 
   // appends at the back of the queue (lowest time priority at this price)
-  iterator append(const Order & order) {
-    assert(order.price == _price && order.remaining() > 0);
+  void append(Order & order) noexcept {
+    assert(order.price == _price && order.remaining() > 0 && !order.isResting());
+    order.level = this;
     _totalQty += order.remaining();
-    return _orders.insert(_orders.end(), order);
+    _orders.push_back(order);
   }
 
-  // partial or full fill of a resting order; priority is preserved
-  void fill(iterator it, Quantity qty) noexcept {
-    it->fill(qty);
+  // partial or full fill of a resting order; priority is preserved (caller removes a filled order)
+  void fill(Order & order, Quantity qty) noexcept {
+    assert(order.level == this);
+    order.fill(qty);
     _totalQty -= qty;
   }
 
-  // removes order from the queue; returns the removed order by value
-  Order erase(iterator it) {
-    Order order = *it;
+  // unlinks order from the queue
+  void erase(Order & order) noexcept {
+    assert(order.level == this);
     _totalQty -= order.remaining();
-    _orders.erase(it);
-    return order;
+    _orders.erase(order);
+    order.level = nullptr;
   }
 
   iterator       begin()       noexcept { return _orders.begin(); }

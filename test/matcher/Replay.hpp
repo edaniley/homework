@@ -72,6 +72,9 @@ private:
     if (cfg.symbol)          _options.engine.symbol = *cfg.symbol;
     if (cfg.selfTradePolicy) _options.engine.selfTradePolicy = *cfg.selfTradePolicy;
     if (cfg.snapshot)        _options.snapshot = *cfg.snapshot;
+    if (cfg.maxOrders)       _options.engine.maxOrders = *cfg.maxOrders;
+    if (cfg.maxLevels)       _options.engine.maxLevels = *cfg.maxLevels;
+    if (cfg.retainedOrders)  _options.engine.retainedOrders = *cfg.retainedOrders;
   }
 
   template <typename Req>

@@ -31,12 +31,14 @@ enum class RejectReason : uint8_t {
   InvalidPrice,
   InvalidTimeInForce,   // e.g. market order with GTC
   UnknownOrder,         // cancel of an order that is not resting
+  CapacityExceeded,     // engine order pool exhausted (see EngineConfig::maxOrders)
 };
 
 enum class CancelReason : uint8_t {
   UserRequested,
   IOCRemainder,         // unfilled part of an IOC / market order
   SelfTrade,            // removed by self-trade prevention
+  CapacityExceeded,     // remainder could not rest: no free price level (see EngineConfig::maxLevels)
 };
 
 // Self-trade prevention policy: which side of a would-be self match is canceled
@@ -89,6 +91,7 @@ constexpr std::string_view toString(RejectReason v) noexcept {
     case RejectReason::InvalidPrice:       return "INVALID_PRICE";
     case RejectReason::InvalidTimeInForce: return "INVALID_TIME_IN_FORCE";
     case RejectReason::UnknownOrder:       return "UNKNOWN_ORDER";
+    case RejectReason::CapacityExceeded:   return "CAPACITY_EXCEEDED";
   }
   return "?";
 }
@@ -98,6 +101,7 @@ constexpr std::string_view toString(CancelReason v) noexcept {
     case CancelReason::UserRequested: return "USER_REQUESTED";
     case CancelReason::IOCRemainder:  return "IOC_REMAINDER";
     case CancelReason::SelfTrade:     return "SELF_TRADE";
+    case CancelReason::CapacityExceeded: return "CAPACITY_EXCEEDED";
   }
   return "?";
 }

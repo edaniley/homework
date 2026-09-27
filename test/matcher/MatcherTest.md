@@ -1,5 +1,5 @@
-# Matching Engine Tests
 
+# Matching Engine Tests
 Tests for the single-market matching engine in `include/hw/matcher/`.
 
 ---
@@ -20,6 +20,8 @@ The tests show that the engine meets the exercise requirements. Each requirement
 | O8 | **Input validation**: invalid orders are rejected without changing the book | `EngineValidationTests`, `validation_and_errors` scenario |
 | O9 | **Decimal prices** (value + decimals) are exact, and equal values at different scales are the same price | `PriceTests`, `EngineDecimalPriceTests`, `decimal_prices` scenario |
 | O10 | **Clean interface**: the engine can be driven with no custom code, JSON in and JSON out | `MatcherReplay` tool, `JsonParseTests`, `JsonFormatTests`, `ReplayTests`, all scenarios |
+| O11 | **No heap on the critical path**: processing requests never allocates; all memory is sized by `EngineConfig` and allocated once when the engine is built | `NoHeapTests` |
+| O12 | **Bounded capacity**: when the order pool or level pool is full, requests fail cleanly and deterministically, and pool accounting stays exact | `EngineCapacityTests`, `OrderBookTests/LevelPoolExhaustion`, `capacity_limits` scenario |
 
 ---
 
@@ -37,6 +39,7 @@ The tests show that the engine meets the exercise requirements. Each requirement
  ├──────────────────────────────────────────────────────────────────────────┤
  │ 1. Unit tests                    Price / Order / PriceLevel / OrderBook   │
  │    direct C++ API                Engine* suites (process() + Recorder)    │
+ │                                  NoHeapTests (counting operator new)      │
  └──────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -59,6 +62,8 @@ The tests show that the engine meets the exercise requirements. Each requirement
 - **Determinism is checked two ways:**
   - at the API level, by running the engine twice on 20,000 random requests and comparing the event streams (`Event` has `operator==`)
   - at the byte level, by replaying generated JSON twice and comparing output strings, and by `RunScenario.cmake` running every scenario twice
+- **Heap use is measured, not assumed.** `NoHeapTest.cpp` replaces the global `operator new` / `delete` for the test binary with a version that counts allocations while a flag is set. The engine then processes tens of thousands of random requests, including runs with tiny pools where capacity limits and retention evictions happen constantly, and the test requires **zero** allocations. `CounterDetectsAllocations` checks that the counter itself works. As a mutation check, removing the book's `reserve()` calls makes the test fail.
+- **Pool accounting is checked on every request.** `RandomizedUnderCapacityPressure` checks that orders in the pool always equal resting orders plus retained orders, and never exceed `maxOrders`; that retained orders never exceed `retainedOrders`; that price levels never exceed `maxLevels`; and that the heap fallback is never used.
 - **Expected files are reviewed by hand.** Every line of the expected scenario output was checked by hand against the matching rules, not just copied from the engine's output. The harness was also checked the other way: changing one value in an expected file makes the test fail with a diff.
 
 ### 2.3 Cancel during a match
@@ -87,6 +92,7 @@ The engine is a single-threaded actor, so a cancel can never land *in the middle
 | `OrderBookTest.cpp` | `OrderTests`, `PriceLevelTests`, `OrderBookTests` |
 | `EngineTest.cpp` | `Engine*` suites |
 | `JsonReplayTest.cpp` | `JsonParseTests`, `JsonFormatTests`, `ReplayTests`; also compiles Boost.JSON (`boost/json/src.hpp`) for the test binary |
+| `NoHeapTest.cpp` | `NoHeapTests`; replaces global `operator new`/`delete` in the `MatcherTest` binary with counting versions |
 | `TestHelpers.hpp` | `limit()` / `market()` request builders, `Recorder` event sink, `EngineFixture`, `randomRequests()`, stream operators so Boost.Test prints readable values on failure |
 | `JsonCodec.hpp` | JSON ↔ requests, events and query results (Boost.JSON, header-only) |
 | `Replay.hpp` | `Replay` driver: reads JSON Lines commands, writes JSON Lines results |
@@ -97,14 +103,14 @@ The engine is a single-threaded actor, so a cancel can never land *in the middle
 
 Both executables are built with `-Wall -Wextra -fsanitize=address`.
 
-### 3.2 Unit test suites (83 test cases)
+### 3.2 Unit test suites (98 test cases)
 
 | Suite | Cases | Covers |
 |---|---:|---|
 | `PriceTests` | 9 | comparison across scales, validity, `normalized()`, `rescale()` including overflow and precision loss, `toString()`, extreme values |
-| `OrderTests` | 3 | `fill()` status changes, `crosses()` for buy/sell/market, `cancel()` |
-| `PriceLevelTests` | 1 | FIFO order, total quantity bookkeeping, a partial fill keeping priority |
-| `OrderBookTests` | 6 | empty book, bid/ask sort order, level totals, `fillBest`, `remove`, `find`, depth limit |
+| `OrderTests` | 4 | `fill()` status changes, `crosses()` for buy/sell/market, `cancel()`, equality ignores list membership |
+| `PriceLevelTests` | 2 | FIFO order, total quantity bookkeeping, a partial fill keeping priority, destructor unlinks orders |
+| `OrderBookTests` | 9 | empty book, sort order with levels inserted at the top, middle and bottom, level totals, fills, removing levels from the middle, level pool exhaustion, priority-order iteration, `clear()`, 20k random operations against a `std::map` model |
 | `EngineValidationTests` | 6 | invalid size, price, decimals and time in force; duplicate ids (resting, finished, rejected); rejects leave the book unchanged |
 | `EngineMatchingTests` | 10 | resting, non-crossing orders, full fill, maker price, price priority on both sides, time priority, price beating time, multi-level sweep, event sequence numbers |
 | `EnginePartialFillTests` | 4 | maker keeps priority, remainder rests, queue position of the rested remainder, repeated partial fills |
@@ -118,6 +124,8 @@ Both executables are built with `-Wall -Wextra -fsanitize=address`.
 | `JsonParseTests` | 5 | full and default fields, market without price, all commands, error messages |
 | `JsonFormatTests` | 2 | exact serialized form of every event and query |
 | `ReplayTests` | 6 | comments/blank lines, error line numbers and recovery, `config` placement, snapshots, status output, byte-level determinism |
+| `EngineCapacityTests` | 7 | order pool full of resting orders, invalid order on a full pool, retention eviction and id reuse, zero retention, level pool full, destruction with live orders, randomized accounting under capacity pressure |
+| `NoHeapTests` | 3 | counter self-check; zero allocations over 50k random requests; zero allocations at capacity limits (3 retention settings) |
 
 ### 3.3 Scenario tests
 
@@ -133,6 +141,7 @@ Both executables are built with `-Wall -Wextra -fsanitize=address`.
 | `decimal_prices` | mixed scales in one level, maker's price format in trades, decimals > 18 rejected |
 | `validation_and_errors` | engine rejects, and parse errors with line numbers (processing continues) |
 | `snapshots` | `config` with `snapshot: top`: a top-of-book snapshot after every request |
+| `capacity_limits` | tiny pools set with `config`: remainder canceled when no price level is free, retired order evicted to make room, reject when every slot holds a resting order |
 
 ---
 
@@ -162,7 +171,8 @@ Boost is expected at `~/Toolbox/boost_1_90_0` (see the top-level `CMakeLists.txt
 
 ```bash
 MatcherReplay [--symbol S] [--stp cancel_newest|cancel_oldest|cancel_both]
-              [--snapshot none|top|depth] [input.jsonl]
+              [--snapshot none|top|depth] [--max-orders N] [--max-levels N]
+              [--retained-orders N] [input.jsonl]
 ```
 
 It reads commands from the file, or from stdin if no file is given, and writes results to stdout. A summary line (`lines=… commands=… errors=…`) goes to stderr. The exit code is 0 even when some input lines have errors, because those errors are part of the output.
@@ -185,7 +195,7 @@ One JSON object per line. Blank lines and lines starting with `#` are ignored. E
 | `top` | — |
 | `depth` | `levels` (optional; default all) |
 | `status` | `id` |
-| `config` | `symbol`, `stp`, `snapshot` — must come before any other command |
+| `config` | `symbol`, `stp`, `snapshot`, `max_orders`, `max_levels`, `retained_orders` — must come before any other command |
 
 A price is the integer `price` together with `decimals`: `"price":6543210,"decimals":2` is 65432.10. Market orders must be `ioc`.
 
@@ -199,7 +209,7 @@ Every line is one JSON object, with keys always in the same order:
 | order rejected | `{"seq":2,"event":"rejected","id":2,"reason":"invalid_price"}` |
 | trade | `{"seq":3,"event":"trade","maker":1,"taker":2,"maker_account":1,"taker_account":2,"taker_side":"buy","price":100,"decimals":0,"qty":3,"maker_remaining":2,"taker_remaining":0}` |
 | remainder rested | `{"seq":4,"event":"rested","id":2,"price":100,"decimals":0,"remaining":7}` |
-| order canceled | `{"seq":5,"event":"canceled","id":2,"remaining":7,"reason":"user_requested"}` (`user_requested` / `ioc_remainder` / `self_trade`) |
+| order canceled | `{"seq":5,"event":"canceled","id":2,"remaining":7,"reason":"user_requested"}` (`user_requested` / `ioc_remainder` / `self_trade` / `capacity_exceeded`) |
 | cancel rejected | `{"seq":6,"event":"cancel_rejected","id":9,"reason":"unknown_order"}` |
 | query result | `{"query":"top","bid":{"price":100,"decimals":0,"qty":5,"orders":2},"ask":null}` |
 | automatic snapshot | same as a query result, with key `"snapshot"` instead of `"query"` |
@@ -242,6 +252,8 @@ For a non-default self-trade policy, construct `EngineFixture f(SelfTradePolicy:
 ## 5. Known limitations and notes
 
 - **Depth level price format:** a depth level shows its price in the decimals of the order that created the level. The value is always correct, but after that order leaves, the format may differ from the orders still resting there.
-- **Rejected ids are used up:** any id the engine has seen (resting, finished or rejected) can't be reused. A reused id is rejected with `duplicate_order_id`.
-- **Heap use:** the current engine uses the standard containers (`std::map`, `std::list`, `std::unordered_map`), which allocate on the critical path. The tests don't depend on how the containers work inside, so they should keep working unchanged when these are replaced with the intrusive `DList` and a pool allocator.
+- **Order ids and retention:** an id is a duplicate while the engine still holds that order, resting or finished. Finished orders (filled, canceled or rejected) are kept only while they fit the retention window (`retained_orders`, default unlimited) and the order pool (`max_orders`, default 65,536). The oldest is evicted first. After eviction, `status` returns `null` and the id can be reused.
+- **Capacity:** if every order slot holds a resting order, a new order is rejected with `capacity_exceeded`. If a remainder needs a new price level and all `max_levels` (default 4,096) are in use, the remainder is canceled with `capacity_exceeded`.
+- **Heap use:** engine construction, the JSON harness and the tests' `Recorder` allocate. `MatchingEngine::process()` does not (see `NoHeapTests`). Its own event sink must also avoid allocating if the whole path is to stay heap-free.
+- **Changes during the switch to heap-free containers:** all engine, JSON and scenario tests passed unchanged when `std::map`, `std::list` and `std::unordered_map` were replaced with the `std::vector<PriceLevel*>` levels, the intrusive `DList` and the `AllocatorTrivial` / `HashTableTrivial` pools. Only the `PriceLevel` and `OrderBook` unit tests were rewritten, because their API changed (the book now links caller-owned orders instead of copying them).
 - **What is not tested:** concurrency (by design, the engine is single-threaded), performance, and the assert-only checks inside the containers (Boost.Test has no death tests).

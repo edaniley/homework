@@ -16,6 +16,7 @@ add_executable(MatcherTest
     OrderBookTest.cpp
     EngineTest.cpp
     JsonReplayTest.cpp
+    NoHeapTest.cpp
 )
 target_include_directories(MatcherTest PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_compile_options(MatcherTest PRIVATE ${MATCHER_TEST_OPTIONS})
