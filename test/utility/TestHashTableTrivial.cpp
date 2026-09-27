@@ -1,6 +1,10 @@
 #include <boost/test/unit_test.hpp>
 #include <hw/utility/HashTableTrivial.hpp>
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <random>
 #include <stdexcept>
@@ -323,6 +327,122 @@ BOOST_AUTO_TEST_CASE(RandomizedAgainstUnorderedMap) {
   BOOST_CHECK_EQUAL(visited, model.size());
   BOOST_CHECK_EQUAL(t.allocator().inUse(), model.size());
   BOOST_CHECK_EQUAL(t.allocator().fallbackCount(), 0u);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+// ============================================================================
+// Byte-array keys with a custom hash functor (merged from the former
+// src/test/utility/HashTableTrivialTest.cpp)
+// ============================================================================
+
+namespace {
+constexpr size_t TEST_KEY_SIZE = 8;
+using ByteKey = std::array<std::byte, TEST_KEY_SIZE>;
+
+ByteKey filledKey(int b) {
+  ByteKey k;
+  std::fill(k.begin(), k.end(), static_cast<std::byte>(b));
+  return k;
+}
+
+ByteKey indexKey(size_t i) {
+  ByteKey k{};
+  std::memcpy(k.data(), &i, std::min(sizeof(i), TEST_KEY_SIZE));
+  return k;
+}
+}
+
+namespace {
+// custom hasher passed as the Hash template argument (specializing std::hash for
+// std::array<std::byte, N>, which is not a program-defined type, would be undefined behaviour)
+struct ByteKeyHash {
+  size_t operator()(const ByteKey & k) const noexcept {
+    size_t seed = 0;
+    for (std::byte b : k) {
+      seed ^= static_cast<size_t>(b) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
+    }
+    return seed;
+  }
+};
+
+using ByteKeyTable = HashTableTrivial<ByteKey, int, ByteKeyHash>;
+}
+
+BOOST_AUTO_TEST_SUITE(HashTableTrivialByteKeyTests)
+
+BOOST_AUTO_TEST_CASE(ConstructionAndEmpty) {
+  BOOST_CHECK_THROW(ByteKeyTable(0), std::invalid_argument);
+  ByteKeyTable ht(10);
+  BOOST_CHECK_EQUAL(ht.size(), 0u);
+  BOOST_CHECK(ht.empty());
+}
+
+BOOST_AUTO_TEST_CASE(InsertAndFind) {
+  ByteKeyTable ht(10);
+  const ByteKey key1 = filledKey(1), key2 = filledKey(2), key3 = filledKey(3);
+  BOOST_CHECK(ht.insert(key1, 100));
+  BOOST_CHECK_EQUAL(ht.size(), 1u);
+  BOOST_CHECK(!ht.empty());
+  BOOST_CHECK(ht.insert(key2, 200));
+  BOOST_CHECK(ht.insert(key3, 300));
+  BOOST_CHECK_EQUAL(ht.size(), 3u);
+
+  BOOST_CHECK_EQUAL(*ht.find(key1), 100);
+  BOOST_CHECK_EQUAL(*ht.find(key2), 200);
+  BOOST_CHECK_EQUAL(*ht.find(key3), 300);
+  BOOST_CHECK(ht.find(filledKey(99)) == nullptr);
+
+  BOOST_CHECK(!ht.insert(key1, 101));                      // duplicate
+  BOOST_CHECK_EQUAL(ht.size(), 3u);
+  BOOST_CHECK_EQUAL(*ht.find(key1), 100);
+}
+
+BOOST_AUTO_TEST_CASE(Erase) {
+  ByteKeyTable ht(10);
+  const ByteKey key1 = filledKey(1), key2 = filledKey(2);
+  ht.insert(key1, 100);
+  ht.insert(key2, 200);
+  BOOST_CHECK(ht.erase(key1));
+  BOOST_CHECK_EQUAL(ht.size(), 1u);
+  BOOST_CHECK(ht.find(key1) == nullptr);
+  BOOST_CHECK(!ht.erase(filledKey(99)));
+  BOOST_CHECK_EQUAL(ht.size(), 1u);
+  BOOST_CHECK(ht.erase(key2));
+  BOOST_CHECK(ht.empty());
+}
+
+BOOST_AUTO_TEST_CASE(Clear) {
+  ByteKeyTable ht(10);
+  ht.insert(filledKey(1), 100);
+  ht.insert(filledKey(2), 200);
+  ht.clear();
+  BOOST_CHECK(ht.empty());
+  BOOST_CHECK(ht.find(filledKey(1)) == nullptr);
+  BOOST_CHECK(ht.find(filledKey(2)) == nullptr);
+}
+
+BOOST_AUTO_TEST_CASE(LargeNumberOfElements) {
+  constexpr size_t N = 1000;
+  ByteKeyTable ht(N);
+  for (size_t i = 0; i < N; ++i) {
+    BOOST_CHECK_MESSAGE(ht.insert(indexKey(i), static_cast<int>(i)), "Insertion failed for key " << i);
+  }
+  BOOST_CHECK_EQUAL(ht.size(), N);
+  for (size_t i = 0; i < N; ++i) {
+    const int * v = ht.find(indexKey(i));
+    BOOST_REQUIRE(v);
+    BOOST_CHECK_EQUAL(*v, static_cast<int>(i));
+  }
+  for (size_t i = 0; i < N / 2; ++i) {
+    BOOST_CHECK_MESSAGE(ht.erase(indexKey(i)), "Erasure failed for key " << i);
+  }
+  BOOST_CHECK_EQUAL(ht.size(), N / 2);
+  for (size_t i = 0; i < N; ++i) {
+    BOOST_CHECK_EQUAL(ht.find(indexKey(i)) != nullptr, i >= N / 2);
+  }
+  ht.clear();
+  BOOST_CHECK(ht.empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

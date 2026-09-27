@@ -6,11 +6,21 @@ add_executable(UtilityTest
     DListTest.cpp
     TestAllocator.cpp
     TestHashTableTrivial.cpp
+    TestHashArray.cpp
+    TestHashVarray.cpp
+    TestSwissTableMT.cpp
+    TestKeyBuilder.cpp
+    TestPriorityQueue.cpp
+    TestOrderBurstControl.cpp
+    TestEPoller.cpp
 )
 
 target_include_directories(UtilityTest PRIVATE
     ${PROJECT_SOURCE_DIR}/include
 )
+
+find_package(Threads REQUIRED)
+target_link_libraries(UtilityTest PRIVATE Threads::Threads)
 
 target_compile_options(UtilityTest PRIVATE -Wall -Wextra -fsanitize=address -fno-omit-frame-pointer)
 target_link_options(UtilityTest PRIVATE -fsanitize=address)
