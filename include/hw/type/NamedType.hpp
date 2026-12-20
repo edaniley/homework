@@ -1,34 +1,31 @@
-// --- START FILE:include/hw/type/NamedType.hpp ---
-
 #pragma once
 
-#include <string_view>
+#include <type_traits>
 #include <hw/type/NameTag.hpp>
 
 namespace hw::type {
 
 // template <typename Type>
 // concept NamedType = requires {
-//   Type::name_tag();
+//     Type::name_tag();
 // };
 
 template <NameTag Tag, typename Type>
 struct NamedType {
   static constexpr std::string_view name_tag () {
-    return Tag.toString();
-  }
-  static constexpr size_t size() {
-    return sizeof (Type);
+    return std::string_view(Tag._nametag, sizeof(Tag._nametag));
   }
 
-  operator const Type & () const  { return static_cast<const Type &> (*this); }
+  static constexpr size_t size() {
+    return sizeof(Type);
+  }
+
+  operator const Type & () const  { return static_cast<const Type &>(*this); }
   operator Type &       ()        { return static_cast<Type &>(*this); }
 };
 
 static_assert(std::is_same_v< NamedType<"Bid", int>, NamedType<"Bid", int>>);
-static_assert(!std::is_same_v<NamedType<"Bid", int>, NamedType<"Ask", int>>);
-static_assert(!std::is_same_v<NamedType<"Bid", int>, NamedType<"Bid", short>>);
+static_assert(!std::is_same_v< NamedType<"Bid", int>, NamedType<"Ask", int>>);
+static_assert(!std::is_same_v< NamedType<"Bid", int>, NamedType<"Bid", short>>);
 
 }
-
-// --- END FILE:include/hw/type/NamedType.hpp ---

@@ -1,4 +1,3 @@
-// --- START FILE: include/hw/utility/Clock.hpp ---
 #pragma once
 
 #include <cstdint>
@@ -112,6 +111,4 @@ private:
   alignas(64) CalibrationData _data;
 };
 
-} // namespace hw::utility
-
-// --- END FILE: include/hw/utility/Clock.hpp ---
+}

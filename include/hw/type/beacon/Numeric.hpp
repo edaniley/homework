@@ -70,7 +70,7 @@ struct NamedNumericType {
    * String-based Write: For JSON/Tests. Handles "A", "0x41", or "65".
    */
   static void set(std::byte* ptr, std::string_view val) {
-    set(ptr, hw::utility::fromString<ValueType>(std::string(val)));
+    set(ptr, hw::utility::text::fromString<ValueType>(std::string(val)));
   }
 
   /**

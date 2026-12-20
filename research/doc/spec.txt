@@ -1,0 +1,976 @@
+================================================================================
+RESEARCH PLATFORM SPECIFICATION
+Conservative Intraday SPXW 0DTE Credit-Spread Strategy
+Version 1.1 (revision of v1.0 dated 24 August 2026)
+================================================================================
+
+RESEARCH AND SYSTEM DESIGN ONLY. Not investment advice. 0DTE options are highly
+leveraged and can realize most of their defined loss over a very short interval.
+
+Document conventions
+--------------------
+- "MUST / SHOULD / MAY" are used in the RFC 2119 sense.
+- Requirement IDs (e.g. DATA-03) are stable so later versions can be diffed and
+  traced to tests.
+- Items marked [VERIFY] are market-structure facts that MUST be confirmed
+  against the current Cboe/OCC documents or the data vendor before being coded.
+- Items marked [OPEN] are decisions not yet taken; see Section 16.
+- All times are US/Eastern (ET) unless stated; storage is UTC (see DATA-02).
+
+CHANGE SUMMARY v1.0 -> v1.1
+---------------------------
+1. Added glossary (Section 2), requirement IDs, and a data-flow diagram (3.3).
+2. Added market-structure primer (Section 6): settlement, trading hours,
+   tick sizes, quote mechanics, complex orders, calendar, SPX index behavior.
+3. Rewrote Section 8 (features) in specification style: every feature has a
+   formula, window, inputs, edge cases. Directional-efficiency tutorial prose
+   removed and condensed; the signed form is now the primary definition.
+4. Added forward/implied-volatility/delta computation standard (Section 7.3).
+5. Added concrete execution/fill and cost model (Section 11).
+6. Added target technical architecture, storage layout and schemas (Section 14).
+7. Added statistical-power guidance and named multiple-testing methods
+   (Section 13).
+8. Filled in acceptance thresholds (15.1, as PROPOSED defaults), the parameter
+   catalog (Appendix A) and reason codes/data records (Appendix B).
+9. Removed informal/unsupported claims (e.g. "volatility acceleration is often
+   more important than level") or reclassified them as hypotheses.
+10. Added risk-budget, sizing and two-sided (call+put) correlation requirements.
+11. Added open-decision list (Section 16) and dataset-evaluation criteria
+    (Appendix C) as input to the next step: market-data options review.
+
+--------------------------------------------------------------------------------
+CONTENTS
+--------------------------------------------------------------------------------
+ 1  Executive summary
+ 2  Glossary
+ 3  Scope, principles and architecture overview
+ 4  Feature and parameter reduction methodology
+ 5  0DTE pricing factors
+ 6  Market-structure primer
+ 7  Data requirements, quality gates, pricing standards
+ 8  Feature specification
+ 9  Outcome labels
+10  Entry and spread-selection research
+11  Execution, fill and cost model
+12  Position-management research
+13  Modeling, calibration, backtesting and validation
+14  Technical architecture, storage and interfaces
+15  Minimum viable research plan, acceptance criteria, roadmap
+16  Open decisions
+Appendix A  Parameter catalog
+Appendix B  Reason codes and data records
+Appendix C  Historical-dataset evaluation criteria
+References
+
+================================================================================
+1. EXECUTIVE SUMMARY
+================================================================================
+Purpose. Determine whether selling a same-day SPXW call spread, put spread, or
+both is attractive at a specified decision time, and evaluate how the position
+should be managed after entry.
+
+Core design. Three linked models:
+  A. Day and side qualification
+  B. Spread selection
+  C. Post-entry position management
+Call and put spreads are modeled separately: their risk distributions, skew,
+liquidity and response to direction are asymmetric.
+
+Parameter philosophy. Decision time, delta, width, minimum credit, volatility
+limits, profit targets, stop rules and leg-management rules are HYPOTHESES.
+They are selected by nested walk-forward testing, not by convention.
+
+Primary decision. The system does not merely classify a day as volatile or
+quiet. It estimates the conditional distribution of remaining-day SPX outcomes
+and decides whether a specific spread pays adequately for path risk, tail risk,
+liquidity and execution cost.
+
+First milestone. Build an immutable 10:30 ET feature snapshot and a
+candidate-spread outcome dataset. Hold the initial $5-wide, ~25-delta
+candidates to settlement. Establish the predictive value of a compact feature
+set before adding dynamic exits.
+
+Document objective. Define the research architecture, analytics,
+feature-selection process, backtesting controls and dynamic position-management
+experiments required BEFORE implementing order management and execution.
+
+================================================================================
+2. GLOSSARY
+================================================================================
+0DTE            Option expiring on the current trading day.
+SPX / SPXW      S&P 500 index options. SPX = standard (monthly, third-Friday,
+                historically AM-settled) series; SPXW = weekly/daily PM-settled
+                series. [VERIFY current series and settlement conventions]
+NBBO            National Best Bid and Offer, consolidated across US option
+                exchanges (OPRA). Distinct from any single-exchange quote.
+OPRA            Options Price Reporting Authority; consolidated option quote and
+                trade feed.
+Natural         Price at which a spread can be opened/closed immediately against
+price           displayed quotes (sell short at bid, buy long at ask).
+Credit          Premium received on opening a credit spread, per share
+                (multiply by 100 for dollars per contract).
+Width           |short strike - long strike| in index points.
+Touch           SPX trades at or through a strike at any time before settlement.
+Finish ITM      Strike is in the money at the settlement value.
+MAE / MFE       Maximum adverse / favorable excursion of open P&L.
+ES / CVaR       Expected shortfall: mean loss in the worst alpha-tail.
+OOD             Out-of-distribution (feature vector far from training support).
+Point-in-       Only information with a known availability timestamp <= decision
+time (PIT)      timestamp is used.
+Walk-forward    Train on earlier data, validate on the next, test on strictly later.
+Reason code     Enumerated explanation attached to every decision (Appendix B).
+
+================================================================================
+3. SCOPE, PRINCIPLES AND ARCHITECTURE OVERVIEW
+================================================================================
+3.1 Initial strategy universe
+- SPXW options expiring on the current trading day (PM-settled).
+- Vertical call credit spreads and vertical put credit spreads.
+- Short-leg target initially ~20-30 absolute delta (grid in Appendix A).
+- Initial width $5; width is a research parameter.
+- Decision time initially 10:30 ET; time is a research parameter.
+- Defined-risk positions only. Closing the long leg alone is PROHIBITED unless
+  uncovered-option functionality is separately approved and designed.
+- Initial position size: 1 contract per leg-pair (sizing: Section 10.6).
+
+SPXW options are cash-settled and European-style, so there is no early
+assignment and no physical delivery. Rapid mark-to-market and settlement risk
+remain. [1][2]
+
+3.2 Governing principles
+  P1  All parameters are hypotheses. No timing, strike, width, premium, stop or
+      exit rule is presumed optimal.
+  P2  No-trade is a valid output. Reject days/candidates when compensation is
+      inadequate.
+  P3  Point-in-time integrity. Every feature and decision uses only information
+      known at that timestamp (including vendor corrections: use the data as it
+      was available, or flag that revised data was used).
+  P4  Separate sides. Call and put qualification, calibration and thresholds are
+      developed separately.
+  P5  Path AND terminal outcomes. Touch, adverse excursion, liquidity and
+      settlement all matter.
+  P6  Conservative execution. A strategy must survive base and conservative fill
+      assumptions, not only midpoint fills.
+  P7  Interpretability before complexity. Simple calibrated models are the
+      baseline; complexity must prove incremental out-of-sample value.
+
+3.3 Three linked decision models
+Model                   Question                                  Outputs
+A. Day/side qualification Is the state suitable for calls, puts, both, Eligibility, regime,
+                          or neither?                             risk bands, confidence,
+                                                                  reason code
+B. Spread selection     Which candidate pays acceptably for its   Credit, touch risk,
+                        executable risk?                          settlement risk, E[P&L],
+                                                                  ES, liquidity score
+C. Position management  After entry: hold, close spread, or close Action values,
+                        short leg only?                           recommendation, trigger,
+                                                                  confidence
+
+3.4 Decision sequence
+  1. Reconstruct synchronized SPX and SPXW state at the decision timestamp.
+  2. Apply data-quality, calendar, event and liquidity gates.
+  3. Estimate separate downside and upside remaining-day distributions.
+  4. Generate all eligible candidates for the selected parameter grid.
+  5. Score candidates under conservative execution assumptions.
+  6. Return: call eligible / put eligible / both eligible / no trade.
+  7. After entry, update state and compare permitted management actions at each
+     evaluation time.
+  Action(t) = argmax over permitted actions of risk-adjusted conditional value.
+
+3.5 Data-flow diagram
+  Vendor raw files (SPX 1s, SPXW L1 quotes, reference, events)
+       | [ingest, checksum, immutable raw zone]
+       v
+  Contract master + calendar ---> Session reconstruction & QC service
+       |                               | (reject / flag sessions)
+       v                               v
+  Synchronized PIT state store (SPX + option surface per timestamp)
+       |
+       v
+  Versioned feature library --> Candidate generator --> Outcome engine
+       |                                |                     |
+       +-------------> Walk-forward experiment orchestrator <---+
+                                        |
+                         Model registry + calibration
+                                        |
+                           Research decision API (A/B/C)
+                                        |
+                         Backtest integration (same code path)
+                                        |
+      (only after acceptance) Execution simulator / order management
+
+================================================================================
+4. FEATURE AND PARAMETER REDUCTION METHODOLOGY
+================================================================================
+4.1 Selection objective. Strict statistical independence is NOT the goal.
+Useful market variables are correlated. The goal is a compact set of
+economically distinct features giving stable incremental information about the
+defined outcome after costs.
+
+Selection rule (FEAT-01). Retain a feature only if it is (a) known at decision
+time, (b) economically interpretable, (c) robust to data errors, (d)
+incrementally useful out of sample, (e) stable across periods and nearby
+parameter values.
+
+4.2 Why simple correlation is insufficient
+- Relationships may be nonlinear or threshold-based.
+- Call-side and put-side effects may have opposite signs.
+- A feature may matter only with an event, gap or volatility regime.
+- Correlation with win rate may hide deterioration in expected shortfall.
+- Repeated testing of many correlated variables creates false discoveries.
+
+4.3 Feature-selection workflow
+Stage                 Method
+A. Economic grouping  Price location, trend, realized risk, option-implied
+                      risk, skew, liquidity, context, confidence.
+B. Redundancy         Pearson and rank (Spearman) correlation, hierarchical
+                      clustering, variance-inflation factor within a family.
+C. Predictive testing Univariate logistic and quantile models, mutual
+                      information, monotonic buckets, permutation importance,
+                      ablation.
+D. Stability          Sign/magnitude by year, regime, side, entry time and
+                      cost assumption.
+E. Incremental value  Add to a simple baseline; keep only improvements in
+                      calibration, tail prediction, expected P&L or
+                      rejection quality.
+F. Final compact model Smallest model within tolerance of best validated model
+                      (tolerance proposed: within 1 standard error).
+Feature selection MUST be repeated inside every training window (no leakage).
+
+4.4 Parameter-grid control
+Combinations = product of the number of values in each parameter family.
+Appendix A defines the base grid (7 x 5 x 4 = 140 entry configurations per side
+before qualification, credit and management parameters). A full Cartesian grid
+can be computed, but the historical best is not automatically production-worthy
+(selection bias, unstable maxima). Procedure:
+  1. Establish a simple baseline.
+  2. Evaluate one parameter family at a time.
+  3. Remove clearly inferior regions.
+  4. Test interactions only among survivors.
+  5. Run the reduced grid inside nested walk-forward validation.
+  6. Require neighborhood stability around the selected setting.
+  7. Preserve a final untouched holdout period (proposed: most recent 20% of
+     history or the most recent 12 months, whichever is longer; opened once).
+
+================================================================================
+5. 0DTE PRICING FACTORS
+================================================================================
+5.1 Interest rates. The direct economic effect of rates from 10:30 to 16:00 is
+very small. Rates still enter forward estimation, put-call parity, IV and
+model Greeks. Treat as pricing-engine inputs, not day-qualification predictors.
+Source: a documented risk-free curve (e.g. OIS/SOFR or Treasury bills) by date;
+record the source and interpolation in lineage.
+
+5.2 Dividends. Expected index dividends affect spot/forward/call/put
+relationships. Because SPXW is European and cash-settled, there is no
+early-exercise issue. Version 1 infers the intraday forward from put-call
+parity (7.3) rather than modeling constituent dividends. [1][2]
+
+5.3 Volatility skew. Equivalent-delta downside and upside options embed
+different IVs and tail compensation; skew affects candidate credit, delta,
+implied tail probability, and whether rich premium is compensation or a
+warning. Intraday 0DTE skew varies with time and expiration-cycle context. [3]
+  25-delta skew = IV(25-delta put) - IV(25-delta call)
+Variables: 20/25/30-delta skew; ATM-to-put-wing and ATM-to-call-wing slopes;
+local skew around each proposed spread; change since open; percentile vs recent
+history (window: trailing 60 sessions, proposed).
+
+5.4 Jumps. Jumps are a central risk for short-premium 0DTE. Near expiry, gamma
+concentrates near the money, delta changes quickly, and a spread can reprice
+from a small fraction of width toward maximum loss before a stop can execute.
+Variables: largest 1s/5s/1m move; volatility-normalized jump count; morning gap
+and discontinuity score; post-jump continuation vs reversal; scheduled
+afternoon-event flag; after entry: distance-to-strike and jump-intensity
+acceleration.
+
+5.5 PM settlement. Payoff is determined by the official final settlement value
+for the correct SPXW series. A convenient late SPX observation MUST NOT be
+substituted unless the data specification proves it is equivalent.
+Max loss per spread (contract) = 100 x (width - entry credit) + costs
+Max profit per spread          = 100 x entry credit - costs
+Break-even (call spread)       = short strike + credit
+Break-even (put spread)        = short strike - credit
+Settlement spread value (call) = clip(S_T - K_short, 0, width)
+Settlement spread value (put)  = clip(K_short - S_T, 0, width)
+Net P&L = 100 x (credit - settlement value) - total costs   (costs defined in
+Section 11; "costs" always means all-in round-trip cost in dollars.)
+
+================================================================================
+6. MARKET-STRUCTURE PRIMER (required knowledge for implementation)
+================================================================================
+All items below are [VERIFY] against current Cboe/OCC/OPRA documentation.
+
+6.1 Contract and calendar facts
+- Multiplier 100; European exercise; cash settlement in USD.
+- SPXW expirations are listed every weekday (Mon-Fri). On third Fridays the
+  standard SPX monthly series also expires; the two series have different
+  settlement conventions. The contract master MUST key on the option root /
+  settlement type, not just on expiration date.
+- Settlement value is determined from the official index close for PM-settled
+  series; confirm the precise rule, publication time and vendor field.
+- Index options trade later than equities (to 16:15 ET); the underlying index
+  stops updating at 16:00 ET. Handle the 16:00-16:15 window explicitly
+  (settlement-risk only; no new research decisions in this window).
+- Early-close days (13:00 ET equity close) and holidays come from the exchange
+  calendar. Half-day expiries need their own decision-time schedule.
+- DST changes: store UTC, derive ET with a tz database, test the two annual
+  transitions.
+
+6.2 Quote and tick mechanics
+- Penny-pilot-style tick increments apply to SPX options (e.g. $0.05 below
+  $3.00 and $0.10 at/above $3.00). Credits, fills and spread costs MUST be
+  rounded to valid ticks.
+- Displayed bid/ask sizes are limited; deep OTM 0DTE quotes can be one-sided
+  (zero bid). Zero-bid options MUST be excluded from IV and surface fits and
+  from any short-leg candidate.
+- Consolidated NBBO may be locked or crossed momentarily; such records are
+  flagged and handled by the DATA gates, not silently repaired.
+- Quote updates are bursty around SPX jumps; option quotes lag or widen
+  instantly. Pairing an option quote with a future SPX print is prohibited.
+
+6.3 Order and fill mechanics (affects the cost model)
+- Spreads normally trade as complex orders with their own book and price
+  improvement/auction mechanisms; fills can occur inside the NBBO of the legs
+  and can differ from leg-by-leg execution. Level 1 leg quotes do NOT reveal
+  complex-book liquidity.
+- Queue position, hidden liquidity and market impact are not observable in
+  Level 1 data (see 7.2). The cost model (Section 11) therefore uses
+  parametric, conservative slippage.
+- Fees: exchange, clearing (OCC), regulatory and broker commissions are
+  per-contract and non-trivial for $5-wide spreads; encoded as a versioned
+  fee schedule in the cost model.
+
+6.4 SPX index behavior
+- SPX is computed from component prices; early-session values include stale
+  component prices and the first minutes can show artificial smoothing.
+  Decision times earlier than ~10:00 ET require explicit stale-component
+  diagnostics. [VERIFY with vendor]
+- Index time stamps differ across vendors (dissemination vs calculation time).
+  The synchronization tolerance and clock alignment are in DATA-07.
+- The forward implied by options (7.3) differs from spot by carry; index
+  "spot" is not tradable, so distances to strikes SHOULD also be measured
+  against the implied forward.
+
+6.5 Event calendar
+- Scheduled releases (FOMC, CPI, NFP, PCE, Treasury refunding, Fed speakers),
+  index rebalances, VIX and other expirations, quad-witching, month-end. A
+  documented calendar source with timestamps (not just dates) is REQUIRED; each
+  event carries a time, importance class and a pre/post window flag.
+- Unscheduled events are not knowable PIT; they surface only as jumps.
+
+6.6 Margin and capital
+- Defined-risk spread margin = max loss (width x 100 less credit) in typical
+  broker rules [VERIFY with broker]. Capital use, buying-power and portfolio-
+  level drawdown are inputs to sizing (10.6), not afterthoughts.
+
+================================================================================
+7. DATA REQUIREMENTS, QUALITY GATES AND PRICING STANDARDS
+================================================================================
+7.1 SPX data
+- One-second timestamp and index value (record vendor timestamp semantics).
+- Session and market-status flags where available.
+- Derived 1s, 5s, 1m returns; rolling volatility; high-low ranges; jumps;
+  path extrema.
+- Previous official close and official open.
+
+7.2 SPXW Level 1 data
+- Timestamp, expiration, strike, option type (call/put), bid, ask, bid size,
+  ask size.
+- Contract identifier, root/settlement type, quote-condition flags, source
+  exchange or NBBO designation.
+- Platform-derived quote age and synchronization metadata.
+- Minimum sampling: quote-change events preferred; if snapshots, interval <=
+  1 s during 09:30-16:00 for the relevant strike band (proposed: +/- 10% of
+  spot).
+- Level 1 limitation. Top-of-book cannot reveal queue position, hidden
+  liquidity, or impact beyond displayed size; backtests MUST use the execution
+  scenarios of Section 11 and MUST NOT treat the midpoint as a guaranteed fill.
+- Optional trade prints (to measure fills vs quotes) are desirable; see
+  Appendix C.
+
+7.3 Pricing standards (single, versioned implementation used by research and
+backtest)
+- Forward: for each timestamp, estimate F from put-call parity using the
+  near-ATM strikes with valid two-sided quotes: F = K + e^(rT) (C - P), using
+  the strike minimizing |C - P| or a regression across the nearest strikes
+  (method versioned). Reject if fewer than N valid strikes (default 3).
+- Time to expiry T: measured in calendar time to the 16:00 ET settlement
+  (consider a separate intraday-time-weighting convention as a variant).
+- IV: Black-Scholes-Merton on the forward (Black-76 form) from mid prices,
+  with bid and ask IVs retained. Exclude zero-bid quotes.
+- Delta: BSM delta using the option's own IV. Report the actual strike chosen
+  and the actual delta; do not assume the target delta was achieved.
+- Surface: store raw per-strike IV; any smoothing is a separately versioned
+  transform.
+- ATM implied move: ATM straddle mid / S (or 0.8 x straddle as the common
+  normal approximation; one convention versioned and documented).
+
+7.4 Data-quality gates
+Area             Required checks
+SPX              Missing seconds, duplicates, out-of-sequence ticks, stale
+                 intervals, abnormal jumps, session coverage, timezone/DST.
+Options          Bid <= ask, nonnegative prices, quote age, zero bids, crossed
+                 or locked markets, stale duration, adjacent-strike
+                 consistency (monotonic prices and no butterfly arbitrage
+                 beyond tolerance).
+Synchronization  Never pair an option quote with a future SPX observation.
+                 Record underlying age; reject beyond tolerance (proposed:
+                 SPX age <= 2 s, option quote age <= 5 s for each leg).
+Reference data   Correct expiration, root, settlement, multiplier, strike,
+                 session type, holiday schedule, official settlement mapping.
+Research         Dataset, transformation, feature and model versions attached
+lineage          to every decision record.
+
+DATA-01 Raw vendor data is immutable; all corrections are new versions.
+DATA-02 Store timestamps in UTC with nanosecond or microsecond precision;
+        derive ET via a tz database.
+DATA-03 Each session gets a quality status: PASS / WARN / REJECT with reasons;
+        rejected sessions are excluded and counted in every report.
+DATA-04 Sessions rejected must be reviewed for survivorship bias (e.g. do
+        rejections cluster on volatile days?).
+DATA-05 Quality metrics are produced daily and per vendor delivery.
+DATA-06 Contract master is the single source for strikes, roots, expirations.
+DATA-07 Clock alignment between SPX and option feeds is measured (lead/lag
+        test on returns) and documented per vendor.
+
+================================================================================
+8. FEATURE SPECIFICATION
+================================================================================
+Each feature is a versioned research artifact (FEAT-02) and MUST specify: source
+timestamp, sampling window, outlier treatment, missing-data behavior and
+normalization. Notation: S(t) SPX at t; t0 = decision time; open = 09:30 ET
+official open; N = number of 1-second increments; sigma_d = daily-vol scale
+from prior 20 sessions of close-to-close returns (proposed normalizer).
+
+8.1 Compact initial feature set
+Family           Initial variables
+Price/direction  Overnight return; open-to-decision return; location in morning
+                 range; signed directional efficiency; distance from previous
+                 close.
+Realized risk    Normalized morning range; realized volatility; recent/earlier
+                 volatility ratio; max one-minute move; jump count.
+Option-implied   ATM straddle-implied move; 25-delta call IV; 25-delta put IV;
+                 25-delta skew; implied-to-realized ratio.
+Liquidity        Natural spread credit; bid-ask cost; minimum displayed size;
+                 maximum quote age across legs.
+Context          Day of week; scheduled event; early close; monthly
+                 expiration-cycle indicator.
+Confidence       Data-quality score; OOD score; sample-support measure.
+
+8.2 Definitions
+  F01 overnight_return          = open / prev_close - 1
+  F02 open_to_decision_return   = S(t0) / open - 1
+  F03 range_location            = (S(t0) - L) / (H - L), L/H = low/high since open;
+                                  undefined (set missing + flag) if H = L
+  F04 normalized_range          = (H - L) / S(t0) / (ATM implied move)
+                                  (alternatively / sigma_d; version tagged)
+  F05 signed_directional_efficiency (DE)
+      DE = (S(t0) - S(open)) / sum_{i=1..N} |S(t_i) - S(t_{i-1})|
+      Range [-1, +1]; sign = direction, magnitude = trendiness. Sampling
+      interval is a parameter (default 5 s to limit microstructure noise;
+      the 1 s variant is a sensitivity test). |DE| is the (unsigned)
+      efficiency ratio. Returns missing if path length = 0.
+      Interpretation bands (|DE|: <0.2 noisy, 0.2-0.4 moderate, 0.4-0.6
+      some trend, 0.6-0.8 strong, >0.8 very strong) are descriptive only;
+      thresholds used in decisions MUST be learned, not fixed.
+      Hypotheses to test, per side: put spreads underperform when DE is
+      strongly negative; call spreads underperform when DE is strongly
+      positive; a very high |DE| may warrant NO_TRADE. DE is not volatility:
+      two days with equal return and equal volatility can differ in DE.
+  F06 realized_vol (RV)         = sqrt( sum r_i^2 over the window ) annualized or
+                                  scaled to remaining-day horizon; r_i = 1-minute
+                                  (default) log returns; window = open..t0
+  F07 volatility_acceleration   = RV(recent window) / RV(earlier window);
+                                  default recent = last 30 min, earlier = the
+                                  preceding 60 min (or from open if shorter);
+                                  guard against zero denominator and tiny samples
+  F08 max_1m_move               = max |1-minute return| since open
+  F09 jump_count                = # of 1-minute (or 5 s) returns with
+                                  |r| > k * robust sigma (k default 4, bipower
+                                  variation or MAD-based sigma)
+  F10 atm_implied_move          = per 7.3
+  F11 implied_to_realized       = (ATM implied remaining move) / (realized morning
+                                  move measure scaled to the same horizon);
+                                  both numerator and denominator definitions
+                                  versioned
+  F12 iv_25d_call, iv_25d_put, skew_25d  per 5.3 and 7.3
+  F13 natural_credit            = bid(short) - ask(long)
+  F14 bid_ask_cost              = (ask - bid) summed over both legs, absolute and
+                                  as % of natural credit
+  F15 min_displayed_size        = min(bid size short, ask size long)
+  F16 max_quote_age             = max(quote age over the legs and the SPX age)
+  F17 context flags             = from the event calendar (6.5)
+  F18 ood_score                 = e.g. Mahalanobis distance or isolation score vs
+                                  the training window
+  Normalization of all features is fit on the training window only.
+
+================================================================================
+9. OUTCOME LABELS
+================================================================================
+9.1 Terminal outcomes: short strike OTM/ITM at settlement; long strike OTM/ITM;
+settlement spread value; expiration P&L after modeled costs.
+9.2 Path outcomes: short strike touched/crossed; long strike touched; max/min
+marked spread value; MAE/MFE; first-touch time, duration beyond the short
+strike, max penetration; crossed-and-recovered indicator.
+Definition (LABEL-01): "touch" uses SPX index prints (1 s), with the
+underlying path sampled at the same cadence in all experiments; a variant
+using the option-implied forward is a sensitivity test. Marked spread value
+uses spread mid and spread liquidation (natural) value separately.
+9.3 Management outcomes: value of holding; of closing the spread; of closing
+the short only and later disposing of/settling the long; best hindsight action
+(research label ONLY, never a real-time input); realized outcome under each
+predefined implementable policy.
+LABEL-02 Every label stores the horizon, evaluation time and cost scenario.
+
+================================================================================
+10. ENTRY AND SPREAD-SELECTION RESEARCH
+================================================================================
+10.1 Candidate definition
+  Candidate c = (side, short strike, long strike, width, decision time)
+
+10.2 Parameter families: see Appendix A.
+
+10.3 Candidate economics
+  Natural credit        = bid(short) - ask(long)
+  Executable credit     = per Section 11 (base and conservative)
+  Dollar max loss       = 100 x (width - executable credit) + costs
+  Report: natural, midpoint, base and conservative credit; max profit, max loss,
+  break-even, credit/width, loss/credit; P(short touch), P(short finish ITM),
+  P(long touch), P(max loss); expected net P&L, median, ES, adverse-excursion
+  distribution; liquidity score, quote-age penalty, OOD penalty.
+
+Distinction: delta, expiry probability, touch probability, max-loss
+probability and profit probability are DIFFERENT quantities; they are stored
+and calibrated separately. Delta is a hedge ratio and only an approximate
+probability proxy under model assumptions. [4]
+
+10.4 Eligibility and ranking
+  Hard constraints first (all must pass), e.g.:
+    credit/width >= minimum; P(max loss) <= budget; ES <= budget;
+    quote age <= tolerance; displayed size >= position size; no event gate.
+  Then rank:
+    Score = E[net P&L] - tail-risk penalty - illiquidity penalty
+            - model-uncertainty penalty
+  A large credit must never compensate for a prohibited max-loss probability,
+  ES, stale quote or insufficient displayed liquidity.
+  Penalty functional forms and weights are research parameters, set inside
+  walk-forward validation. [OPEN]
+
+10.5 Two-sided positions (call + put, i.e. iron-condor-like)
+  When both sides are eligible, evaluate the PAIR, not two independent trades:
+  joint touch/loss probability (the two legs cannot both finish at max loss
+  but both can be stopped out on a whipsaw), combined margin, combined ES.
+  Joint eligibility is a separate output.
+
+10.6 Sizing and risk budget
+- Research phase 1: fixed 1 contract.
+- Later: size from a per-trade risk budget (% of capital at max loss), a daily
+  loss limit and a consecutive-loss stress; fractional-Kelly style sizing only
+  as a documented experiment with an explicit cap.
+- The platform reports max loss in dollars and as % of capital for every
+  candidate.
+
+================================================================================
+11. EXECUTION, FILL AND COST MODEL
+================================================================================
+11.1 Scenarios
+Scenario        Entry/exit assumption                         Use
+Optimistic      Near midpoint.                                Diagnostic upper
+                                                              bound only.
+Base            Mid degraded toward natural by a fraction     Primary research
+                f_base of the spread, scaled by width, size,  case.
+                quote age and market state.
+Conservative    Natural price plus fast-market slippage.      Survivability and
+                                                              tail stress.
+
+11.2 Parametric fill model (proposed defaults; calibrate when trade-print or
+live-fill data exists)
+  fill_price = mid - side x ( f x half_spread_total + slippage_extra )
+    f_base = 0.50 (i.e. a fill halfway between mid and natural; sweep 0.25-0.75)
+    f_conservative = 1.00 (natural)
+    slippage_extra adds ticks when quote age > threshold, volatility
+    acceleration high, or within a jump window; for exits during fast markets
+    use the worst of natural and a latency-shifted quote (latency 1-5 s).
+  All prices rounded to a valid tick in the unfavorable direction.
+
+11.3 Costs
+  Per contract per leg: exchange + clearing + regulatory + broker commission, from
+  a versioned fee schedule; applied on entry, exit and (if closed) settlement
+  treatment. Cash-settled expiry has no exit trading cost but may have
+  settlement/exercise fees [VERIFY with broker].
+
+11.4 Fill-probability
+  Passive (limit inside the spread) entries are NOT assumed to fill. Research
+  version 1 assumes marketable/near-natural execution only; a fill-probability
+  model is deferred to the execution-simulator phase (15.3).
+
+================================================================================
+12. POSITION-MANAGEMENT RESEARCH
+================================================================================
+12.1 Permitted actions
+Action            Interpretation                          Research requirement
+Hold              Continue the original vertical.         Expected decay benefit must
+                                                          compensate conditional loss
+                                                          and tail risk.
+Close spread      Buy back short, sell long as            Use executable liquidation
+                  a package or coordinated legs.          prices and costs.
+Close short only  Buy back short; retain long.            Treat as a new long,
+                                                          directional, convex position
+                                                          with its own exit policy.
+Close long only   Removes protection; leaves an           PROHIBITED in the initial
+                  uncovered short option.                 defined-risk system.
+
+12.2 State variables after entry
+  SPX distance to short/long strikes (points and vol-normalized); short delta,
+  spread delta, spread gamma, remaining time; current bid/ask of both legs and
+  spread liquidation cost; open P&L relative to initial credit and max loss;
+  realized volatility, acceleration, jumps, momentum, skew since entry;
+  conditional finish-OTM, long-touch and max-loss probabilities; expected value
+  of each permitted action. Evaluation cadence: every 1 minute (default),
+  plus event-driven evaluation on a touch/jump.
+
+12.3 Short-strike breach research
+  A short leg becoming ITM is a state change, not automatically an exit. A
+  transient one-point breach differs from sustained penetration with accelerating
+  volatility.
+  Trigger family    Candidate variables
+  Distance          Raw strike distance; volatility-normalized distance.
+  Penetration       One point; 25% of width; 50% of width; proximity to long
+                    strike.
+  Duration          Immediate; 30 s; 1, 3, 5 minutes ITM.
+  Option state      Short delta thresholds; spread value as credit multiple;
+                    % of width; max-loss probability.
+  Market state      Volatility acceleration; continuation momentum; jumps; skew
+                    expansion; liquidity deterioration.
+
+12.4 Profit capture and time exits
+- Capture 25/50/75/90% of max profit.
+- Close when spread ask falls below an absolute threshold.
+- Close when expected remaining profit < expected remaining loss.
+- Close when tail risk per dollar of remaining reward exceeds a threshold.
+- Time exits at 14:00, 14:30, 15:00, 15:30, 15:45, 15:50.
+- Hold to settlement only when a final risk and liquidity gate passes.
+  Remaining reward-to-risk = remaining collectible premium / conditional
+  expected loss from now.
+  Caution: late-day exits face wide quotes; each exit simulation uses the
+  exit-time quote, never an earlier one.
+
+12.5 Short-only exit comparison
+  Compare EV(hold spread), EV(close spread), EV(close short, retain long). Each
+  estimate includes executable bid/ask, fees, slippage, quote age,
+  continuation/reversal probabilities, remaining time, and the later
+  liquidation or settlement value of the retained long.
+
+12.6 Sequencing. Entry rules are validated first, then management rules, then
+joint optimization. Without sequencing, a management rule can hide a poor
+entry rule, or a favorable entry sample can make an ineffective exit look
+effective.
+
+================================================================================
+13. MODELING, CALIBRATION, BACKTESTING AND VALIDATION
+================================================================================
+13.1 Baseline models: conditional historical buckets; logistic regression
+(strike touch, settlement breach); quantile regression (remaining-day high/
+low); survival/hazard models (time-to-strike); GLMs for expected P&L and
+action value.
+13.2 Nonlinear candidates: gradient-boosted trees; random forests; quantile
+boosting; calibrated ensembles; regime-specific models where sample size is
+adequate. A nonlinear model advances only with stable incremental value over
+the baseline after costs and usable probability calibration.
+13.3 Calibration requirements: calibration curves by probability bucket;
+Brier score and log loss; predicted vs realized frequency by side and regime;
+calibration by decision time and distance-to-strike; tail-probability
+calibration (max-loss, long-touch). Calibration methods: isotonic or Platt,
+fitted on validation folds only.
+
+13.4 Statistical power and sample size
+- A year has ~250 sessions; with one decision per day per side, effective
+  sample sizes are small and heavily autocorrelated (volatility clusters).
+- Max-loss events are rare; report the event count and exact/Bayesian
+  confidence intervals for every probability estimate; do not fit a model
+  whose rare-event count is below a stated minimum (proposed: >= 30 events
+  per fold for tail-probability models).
+- Use block bootstrap (blocks of 5-10 days) for confidence intervals.
+- Minimum history recommendation: >= 5 years including at least one
+  high-volatility regime (a dataset covering only calm years is insufficient)
+  - see Appendix C. Pre-2022 history lacks daily-expiry coverage on Tue/Thu;
+  treat that as a regime/structure break. [VERIFY listing dates]
+
+13.5 Walk-forward design
+  1. Train on an earlier period.
+  2. Select and calibrate parameters on the next period.
+  3. Test on a strictly later untouched period.
+  4. Roll or expand the window and repeat.
+  5. Aggregate only predictions that were out of sample at the time.
+  6. Repeat feature selection inside every training window.
+  7. Use a purge/embargo gap of at least 1 session between windows.
+  Proposed default: expanding train, 6-month validation, 3-month test, rolling
+  quarterly.
+
+13.6 Multiple-testing protection
+- Retain every attempted configuration and the total trial count (experiment
+  registry).
+- Nested validation and false-discovery control: Benjamini-Hochberg for
+  feature screens; Deflated Sharpe Ratio and/or White's Reality Check/Hansen
+  SPA for strategy selection; Probability of Backtest Overfitting (CSCV).
+- Report selection-adjusted performance and confidence intervals.
+- Require nearby parameter settings to perform similarly.
+- Reject configurations dependent on a few unusually profitable days (e.g.
+  drop the top 5 days; sign of the result must hold).
+
+13.7 Execution scenarios: Section 11.
+
+13.8 Robustness tests: shift timestamps by 1-5 minutes; shift delta target by
+one strike; change width and degrade entry credit; increase exit costs and
+quote latency; remove scheduled-event days and highest-profit days; cluster
+worst losses and stress consecutive loss days; reduce the feature set and
+alter retraining frequency.
+
+================================================================================
+14. TECHNICAL ARCHITECTURE, STORAGE AND INTERFACES
+================================================================================
+14.1 Proposed stack [OPEN - confirm]
+- Language: Python 3.11+ for research; compiled extensions (Rust/C++/Numba)
+  only for proven hot spots (IV/Greeks, path scans).
+- Storage: columnar files (Parquet) on object/file storage, partitioned by
+  trade_date and data_type; DuckDB for queries; a metadata/lineage database
+  (SQLite/Postgres).
+- Orchestration: a workflow tool (e.g. Prefect/Dagster or Makefile-driven) with
+  idempotent, versioned jobs.
+- Experiment tracking: MLflow-style registry for models, parameters, trial
+  counts and metrics.
+- Determinism: the same code, versions and data hash MUST reproduce
+  identical outputs (FEAT-03).
+
+14.2 Storage layout
+  /raw/<vendor>/<data_type>/<trade_date>/...            immutable, checksummed
+  /curated/spx_1s/trade_date=YYYY-MM-DD/                cleaned SPX
+  /curated/spxw_l1/trade_date=YYYY-MM-DD/               cleaned option quotes
+  /reference/{contract_master,calendar,events,rates}/   versioned
+  /state/pit_snapshots/decision_time=HHMM/trade_date=.../ immutable snapshots
+  /features/<feature_version>/...
+  /candidates/<run_id>/ and /outcomes/<run_id>/
+  /models/<model_version>/ and /reports/<run_id>/
+
+14.3 Key schemas (minimum columns)
+  spx_1s:    ts_utc, trade_date, value, vendor_ts_utc, status_flags, dataset_ver
+  spxw_l1:   ts_utc, trade_date, root, expiration, strike, right, bid, ask,
+             bid_size, ask_size, cond_flags, source, dataset_ver
+  contract_master: contract_id, root, expiration, strike, right, multiplier,
+             settlement_type, first_trade_date, last_trade_date
+  decision records: Appendix B.
+  Every row carries dataset_version; every output carries feature_version and
+  model_version.
+
+14.4 Performance and scale targets (proposed)
+- Reconstruct and snapshot one session in < 60 s on a single workstation;
+  full multi-year rebuild reproducible overnight.
+- Raw option-quote volume for 0DTE can be very large (tens to hundreds of
+  millions of quote records per day for the full chain); apply a strike band
+  (7.2) and an explicit storage budget. [OPEN - depends on dataset choice]
+
+14.5 Interfaces (research decision API, versioned)
+- POST /decide      input: decision_time, dataset_version -> qualification
+                    record + ranked candidates
+- POST /manage      input: position, timestamp -> position-state record
+- GET  /runs/{id}   experiment results and lineage
+Same library functions MUST be used by research, backtest and any future
+execution service (no re-implementation).
+Output records: Appendix B.
+
+================================================================================
+15. MINIMUM VIABLE RESEARCH PLAN, ACCEPTANCE CRITERIA AND ROADMAP
+================================================================================
+15.1 Phases
+  Phase 1 Data reconstruction
+    1. Synchronized historical SPX and same-day SPXW sessions.
+    2. Validate timestamps, quotes, calendars, contracts, official settlement
+       mapping.
+    3. Quality reports; reject unusable sessions.
+  Phase 2 Fixed baseline
+    Decision 10:30; width $5; short delta closest to 0.25; one contract;
+    call and put evaluated separately; hold to settlement; no dynamic
+    management.
+  Phase 3 Qualification model
+    Inputs: opening gap; first-hour return and normalized range; volatility
+    acceleration and directional efficiency; max one-minute move; ATM implied
+    move and 25-delta skew; bid-ask cost; scheduled-event flag.
+  Phase 4 Parameter expansion
+    Vary decision time; short delta; width; add profit capture; whole-spread
+    risk exits; test closing the short and retaining the long; only then
+    jointly optimize entry and management.
+
+15.2 Research acceptance criteria
+Area             Minimum acceptance condition (PROPOSED thresholds, to be
+                 approved [OPEN])
+Data             Complete lineage, synchronized clocks, documented rejection
+                 rules, reproducible daily reconstruction; >= 97% of sessions
+                 usable; rejections not concentrated in high-vol days.
+Calibration      Out-of-sample touch, settlement and max-loss probabilities
+                 within a stated tolerance of realized frequency (e.g.
+                 reliability-curve deviation <= 3 percentage points in bins
+                 with adequate counts; Brier skill > 0 vs climatology).
+Economics        Positive expected net P&L in the base case, with the lower
+                 bound of a block-bootstrap 90% interval > 0 after
+                 selection adjustment; non-negative in the conservative
+                 case or a stated, bounded loss.
+Tail risk        ES, max-loss rate and clustered-loss behavior within explicit
+                 budgets (e.g. worst-day loss <= X% of capital; max drawdown
+                 <= Y%; values X, Y to be set).
+Stability        Performance persists across walk-forward windows, nearby
+                 parameter values and major regimes; sign-consistent in >=
+                 70% of windows (proposed).
+Interpretability Every trade/no-trade decision carries a reason code and key
+                 contributing metrics.
+Operations       The same versioned feature/decision logic is used by research,
+                 backtest and future execution services.
+
+15.3 Recommended implementation order
+  1. Historical data lake and contract master.
+  2. Session reconstruction and quality service.
+  3. Versioned feature library.
+  4. Candidate generator and outcome engine.
+  5. Walk-forward experiment orchestrator.
+  6. Calibration and model registry.
+  7. Research decision API.
+  8. Backtest integration.
+  9. Only after research acceptance: execution simulator and order-management
+     integration.
+
+15.4 Final research thesis
+  At each candidate decision time the platform reconstructs the point-in-time
+  SPX and SPXW state and estimates separate conditional distributions for
+  upside and downside movement through PM settlement. It qualifies call and put
+  spreads independently on strike-touch risk, settlement risk, expected P&L
+  after conservative execution costs, expected shortfall, liquidity and model
+  confidence. After entry it compares holding the spread, closing the spread
+  and buying back the short leg only (retaining the long), using the same
+  point-in-time, cost-aware framework.
+
+================================================================================
+16. OPEN DECISIONS
+================================================================================
+  OD-01 Data vendor(s) and history length (next step; see Appendix C).
+  OD-02 Quote data granularity: NBBO vs OPRA full depth; trade prints included?
+  OD-03 Technology stack and hosting (14.1).
+  OD-04 Rate curve source and ATM-implied-move convention.
+  OD-05 Event-calendar source.
+  OD-06 Acceptance thresholds (15.2) and risk budgets (10.6).
+  OD-07 Penalty weights and score functional form (10.4).
+  OD-08 Holdout definition and registry of trials.
+  OD-09 Broker/fee schedule and margin rules for the cost model.
+
+================================================================================
+APPENDIX A. PARAMETER CATALOG
+================================================================================
+Family                Initial research values                   Role / notes
+Decision time         09:45, 10:00, 10:15, 10:30, 10:45,        Entry timing; test
+                      11:00, 11:30                              coarse regions first
+Absolute short delta  0.15, 0.20, 0.25, 0.30, 0.35              Strike selection;
+                                                                record actual strike
+Width                 $5, $10, $15, $20                         Risk/capital structure;
+                                                                compare credit, costs,
+                                                                tail loss, fill quality
+Minimum credit        Absolute $ and credit/width               Economics gate, after
+                                                                conservative cost
+Morning range         Normalized thresholds (learned)           Qualification
+Volatility accel.     Recent/earlier ratio                      Regime change
+Skew                  20/25/30-delta measures                   Asymmetric tail pricing
+Liquidity             Spread, size, age                         Executability
+Market limits         Range, vol, acceleration, jump, skew,     Prefer risk constraints
+                      liquidity, ES                             over a single vol cut
+Profit capture        25%, 50%, 75%, 90% of max profit          Position management
+Risk exit             Credit multiple, % of width,              Tail control
+                      probability threshold
+Breach rule           Distance, duration, penetration           ITM management
+Time exit             14:00 to 15:50                            Late-day gamma control
+Short-only exit       Conditional action-value comparison       Leg management
+Fill factor f         0.25, 0.50, 0.75, 1.00                    Cost model (11.2)
+Evaluation cadence    1 min (default), 30 s, 5 min              Management timing
+Sampling interval     5 s (default), 1 s                        DE and RV features
+
+================================================================================
+APPENDIX B. REASON CODES AND DATA RECORDS
+================================================================================
+B.1 Reason codes
+  No trade:  NO_TRADE_DATA; NO_TRADE_EVENT; NO_TRADE_LIQUIDITY;
+             NO_TRADE_TAIL_RISK; NO_TRADE_NEGATIVE_EXPECTED_VALUE;
+             NO_TRADE_MODEL_UNCERTAINTY
+  Entry:     CALL_ELIGIBLE; PUT_ELIGIBLE; BOTH_SIDES_ELIGIBLE
+  Hold:      HOLD_POSITION; HOLD_TO_SETTLEMENT
+  Exit:      CLOSE_PROFIT_TARGET; CLOSE_TAIL_RISK; CLOSE_TIME_LIMIT;
+             CLOSE_LIQUIDITY_DETERIORATION
+  Leg mgmt:  CLOSE_SHORT_RETAIN_LONG
+  Every code is accompanied by the top contributing metrics and the threshold
+  breached (REASON-01).
+
+B.2 Daily qualification record
+  decision_time, dataset_version, feature_version, model_version,
+  data_quality_status, event_status, market_regime,
+  call_side_eligibility, put_side_eligibility,
+  morning_return, morning_range, realized_volatility,
+  volatility_acceleration, jump_score, trend_score (signed DE),
+  atm_implied_move, put_call_skew,
+  model_confidence, out_of_distribution_score, decision_reason_code
+
+B.3 Candidate-spread record
+  side, short_strike, long_strike, spread_width,
+  short_delta, short_iv, long_iv,
+  natural_credit, executable_credit, entry_cost,
+  maximum_profit, maximum_loss,
+  probability_short_touch, probability_short_finish_itm,
+  probability_long_touch, probability_maximum_loss,
+  expected_net_pnl, expected_shortfall,
+  liquidity_score, candidate_score, eligibility
+
+B.4 Position-state record
+  timestamp, spot, distance_to_short, distance_to_long,
+  short_delta, spread_delta, spread_value, open_pnl,
+  maximum_adverse_excursion, maximum_favorable_excursion,
+  volatility_since_entry, jump_score,
+  probability_finish_otm, probability_long_touch,
+  expected_value_hold, expected_value_close_spread,
+  expected_value_close_short_only,
+  recommended_action, reason_code, model_confidence
+
+  Added in v1.1 (all records): scenario (optimistic/base/conservative),
+  run_id, trade_date, pit_timestamp_utc.
+
+================================================================================
+APPENDIX C. HISTORICAL-DATASET EVALUATION CRITERIA
+================================================================================
+Input to the next step (market-data options review).
+  C1 Coverage: SPX index at 1 s (or better) and SPXW quotes for >= 5 years,
+     including a high-volatility regime; daily expiries (listing history).
+  C2 Quote type: NBBO/consolidated vs single-exchange; bid/ask sizes; quote
+     conditions; trade prints; timestamp precision and source (exchange vs
+     vendor); time zone.
+  C3 Completeness: all strikes in the +/-10% band, 0DTE chain every day; gap
+     and error rates; corrections policy and PIT availability.
+  C4 Reference data: contract master with root/settlement type; official
+     settlement values; holidays/early closes.
+  C5 Delivery: format, size (full-chain quote volume), API vs bulk files,
+     redistribution/licensing for research and later production.
+  C6 Cost: one-off and recurring; scaling for storage and compute.
+  C7 Derived fields: vendor IV/Greeks (useful for cross-checks only; the
+     platform computes its own per 7.3).
+  C8 Reproducibility: versioned, immutable snapshots and checksums.
+  C9 Vendor-clock alignment evidence between index and options feeds (DATA-07).
+
+================================================================================
+REFERENCES
+================================================================================
+[1] Cboe Global Markets. S&P 500 Index Options Product Specifications and SPX
+    product information. https://cboe.com
+[2] Cboe Global Markets. S&P 500 Weeklys Options and SPX Fact Sheet.
+    https://cboe.com and
+    https://cboe.com
+[3] OptionMetrics. When Two SPX Expirations Collide: What Happens Every Third
+    Thursday at 3:45 pm? 11 March 2026. https://optionmetrics.com/blog/when-two-spx-expirations-collide-what-happens-every-third-thursday-at-345-pm
+    [VERIFY: cited title refers to "Thursday"; confirm the date convention.]
+[4] Charles Schwab. Gauge Risk: Options Delta and Probability. 28 August 2023.
+    https://schwab.com
+[5] Options Clearing Corporation. Characteristics and Risks of Standardized
+    Options. https://theocc.com
+
+END OF DOCUMENT

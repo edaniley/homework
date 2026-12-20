@@ -1,63 +1,64 @@
-
-// --- START FILE:include/hw/type/NameTag.hpp ---
-
 #pragma once
 
-#include <type_traits>
+#include <cstddef>
+#include <algorithm>
 #include <string_view>
-#include <compare>
 #include <ostream>
+#include <compare>
+#include <utility>
 
 namespace hw::type {
 
 template <size_t N>
-struct NameTag {
-
-  static constexpr size_t tag_size = N - 1;
+class NameTag {
+public:
+    static constexpr auto tag_size = N - 1;
 
   constexpr NameTag(const char (&str)[N]) noexcept {
-    for (std::size_t i = 0; i < N; ++i) {
-      _nametag[i] = str[i];
-    }
+    std::copy_n(str, tag_size, _nametag);
+  }
+
+  constexpr size_t size() const noexcept {
+    return tag_size;
   }
 
   constexpr std::string_view toString() const noexcept {
-    // Exclude null terminator if present at the end
-    return (N > 0 && _nametag[N - 1] == '\0')
-        ? std::string_view(_nametag, N - 1)
-        : std::string_view(_nametag, N);
+    return {_nametag, tag_size};
   }
 
- constexpr explicit operator std::string_view() const noexcept {
+  constexpr operator std::string_view () const noexcept {
     return toString();
   }
 
-  // C++20 Spaceship operator using the string_view for lexicographical comparison
-  constexpr auto operator <=> (const NameTag& other) const noexcept {
+  constexpr auto operator <=> (const NameTag & other) const noexcept {
     return toString() <=> other.toString();
   }
 
-  constexpr bool operator == (const NameTag& other) const noexcept {
+  constexpr bool operator == (const NameTag & other) const noexcept {
     return toString() == other.toString();
   }
 
-  char _nametag[N]{};
+  char _nametag[tag_size];
 };
 
-// Deduction guide (C++17) to allow NameTag("ping") without explicit size.
 template <size_t N>
 NameTag(const char (&)[N]) -> NameTag<N>;
 
+template <const std::string_view & Tag>
+consteval auto MakeNameTag() {
+  return []<size_t ... Index>(std::index_sequence<Index ...>) {
+    constexpr char text[] = {Tag[Index]..., '\0'};
+    return NameTag{text};
+  } (std::make_index_sequence<Tag.size()>{});
+}
+
 template <size_t N>
-std::ostream& operator << (std::ostream& os, const NameTag<N>& tag) {
-  os << tag.toString ();
-  return os;
+std::ostream & operator << (std::ostream & os, const NameTag<N> & tag) {
+    return os << tag.toString();
 }
 
-static_assert (NameTag("ping") == NameTag("ping"));
-static_assert (NameTag("ping") <  NameTag("pong"));
-static_assert (NameTag("pong") >  NameTag("ping"));
+static_assert(NameTag("ping") == NameTag("ping"));
+static_assert(NameTag("ping") < NameTag("pong"));
+static_assert(NameTag("pong") > NameTag("ping"));
 
 }
-
-// --- END FILE:include/hw/type/NameTag.hpp ---
