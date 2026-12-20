@@ -1,4 +1,5 @@
 #pragma once
+
 #if __GNUC__ < 13
 #define FMT_HEADER_ONLY
 #include <fmt/core.h>

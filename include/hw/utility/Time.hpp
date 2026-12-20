@@ -1,106 +1,122 @@
-// --- START FILE: include/hw/utility/Time.hpp ---
 #pragma once
 
 #include <cstdint>
+#include <ctime>
 #include <chrono>
 #include <type_traits>
-#include <string>
-#include <iomanip>
+#include <thread>
+#include <x86intrin.h>
 #include <sstream>
+#include <iomanip>
 
 #include <hw/utility/Format.hpp>
 
 namespace hw::utility {
 
-using Timestamp = int64_t; // Nanoseconds since Epoch
-using Timepoint = std::chrono::system_clock::time_point;
+  using namespace std::chrono;
 
+  using Timepoint = system_clock::time_point;
+  using Timestamp = int64_t;
 
-template <typename T>
-struct DurationType : std::false_type {};
+  template <typename T>
+  struct DurationType : std::false_type {};
 
-template <typename Rep, typename Period>
-struct DurationType<std::chrono::duration<Rep, Period>> : std::true_type {};
+  template <typename Rep, typename Period>
+  struct DurationType<std::chrono::duration<Rep, Period>> : std::true_type {};
 
-template <typename T>
-inline constexpr bool IsDuration = DurationType<T>::value;
+  template <typename T>
+  inline constexpr bool IsDuration = DurationType<T>::value;
 
-
-template <typename Duration>
-constexpr Timepoint RoundTimepoint(const Timepoint& timepoint, const Duration& duration) {
+  template <typename Duration>
+  constexpr Timepoint RoundTimepoint(const Timepoint& timepoint, const Duration& duration) {
     const auto bucketCnt = std::chrono::duration_cast<Duration>(timepoint.time_since_epoch());
     return Timepoint(bucketCnt - (bucketCnt % duration));
-}
+  }
 
-static_assert(RoundTimepoint(Timepoint(std::chrono::seconds(17)), std::chrono::seconds (15)) ==
-              Timepoint (std::chrono::seconds (15)));
+  static_assert(RoundTimepoint(Timepoint(std::chrono::seconds(17)), std::chrono::seconds(15)) == Timepoint(std::chrono::seconds(15)));
 
+  template <typename Duration>
+  constexpr Duration DurationFromNanoseconds(int64_t nanoseconds) {
+    return std::chrono::duration_cast<Duration>(std::chrono::nanoseconds(nanoseconds));
+  }
 
-/**
- * --- Conversions ---
- */
+  template <typename Timepoint>
+  constexpr int64_t TimepointToNanoseconds(const Timepoint& timepoint) {
+    return static_cast<int64_t>
+    (
+      std::chrono::time_point_cast<std::chrono::nanoseconds>(timepoint).time_since_epoch().count()
+    );
+  }
 
-template <typename Duration>
-constexpr Duration DurationFromNanoseconds(int64_t nanoseconds) {
-  return std::chrono::duration_cast<Duration>(std::chrono::nanoseconds(nanoseconds)) ;
-}
-
-template <typename Duration>
-constexpr Timestamp DurationToNanoseconds(const Duration& duration) {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
-}
-static_assert(DurationToNanoseconds(std::chrono::seconds(42)) == 42'000'000'000);
-
-constexpr Timestamp TimepointToNanoseconds(const Timepoint& timepoint) {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(timepoint.time_since_epoch()).count();
-}
-
-constexpr Timepoint TimepointFromNanoseconds(Timestamp nanoseconds) {
+  constexpr Timepoint TimepointFromNanoseconds(int64_t nanoseconds) {
     return Timepoint(std::chrono::nanoseconds(nanoseconds));
-}
+  }
 
-static_assert(TimepointToNanoseconds(TimepointFromNanoseconds(1748908800000000000)) == 1748908800000000000);
+  static_assert(TimepointToNanoseconds(TimepointFromNanoseconds(1748908800000000000)) == 1748908800000000000);
 
-// Format: 2026-01-04 12:00:00.000000000
-inline std::string TimestampToString(Timestamp nanoseconds, bool local = false) {
-    std::time_t sec = nanoseconds / 1'000'000'000;
-    int32_t nanos = static_cast<int32_t>(nanoseconds % 1'000'000'000);
+  template <typename Duration>
+  constexpr int64_t DurationToNanoseconds(const Duration duration) {
+    return static_cast<int64_t>
+    (
+      std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count()
+    );
+  }
 
-    std::tm tm_struct;
-    if (local) {
-        localtime_r(&sec, &tm_struct);
-    } else {
-        gmtime_r(&sec, &tm_struct);
-    }
+  static_assert(DurationToNanoseconds(std::chrono::seconds(42)) == 42'000'000'000);
+  static_assert(DurationToNanoseconds(std::chrono::nanoseconds(42)) == 42);
 
-    return frmt::format("{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:09}{}",
-                        tm_struct.tm_year + 1900, tm_struct.tm_mon + 1, tm_struct.tm_mday,
-                        tm_struct.tm_hour, tm_struct.tm_min, tm_struct.tm_sec,
-                        nanos, local ? "" : " UTC");
-}
-
-inline std::string TimepointToString(const Timepoint& timepoint, bool local = false) {
-    return TimestampToString(TimepointToNanoseconds(timepoint), local);
-}
-
-/**
- * --- Parsing ---
- */
-inline Timepoint TimepointFromString(const std::string& str, const char* format = "%Y-%m-%d %H:%M:%S") {
+  inline Timepoint TimepointFromString(const char* str, const char* format = "%Y-%m-%d %H:%M:%S") {
     std::tm t{};
     std::istringstream ss(str);
     ss >> std::get_time(&t, format);
     if (ss.fail()) {
-        throw std::runtime_error(frmt::format("Failed to parse time string: {}", str));
+      throw std::runtime_error("failed to parse time string");
     }
-
-    // mktime assumes local time
-    std::time_t time = std::mktime(&t);
+    std::time_t time = mktime(&t);
     if (time == -1) {
-        throw std::runtime_error("mktime failed");
+      throw std::runtime_error("mktime failed");
     }
     return std::chrono::system_clock::from_time_t(time);
-}
+  }
 
-} // namespace hw::utility
-// --- END FILE: include/hw/utility/Time.hpp ---
+  inline std::string TimestampToUtcString(Timestamp timestampNanos) {
+    std::time_t seconds = static_cast<std::time_t>(timestampNanos / 1000000000ULL);
+    std::uint64_t remainingNanos = timestampNanos % 1000000000ULL;
+    std::tm tm_struct;
+    gmtime_r(&seconds, &tm_struct);
+    char buffer[80];
+    std::strftime(buffer, sizeof(buffer), "%F %T", &tm_struct);
+    std::ostringstream oss;
+    oss << buffer << "." << std::setw(9) << std::setfill('0') << remainingNanos << " UTC";
+    return oss.str();
+  }
+
+  inline std::string TimepointToUtcString(Timepoint timepointNanos) {
+    return TimestampToUtcString(TimepointToNanoseconds(timepointNanos));
+  }
+
+  inline std::string TimestampToLocalString(Timestamp timestampNanos) {
+    std::time_t seconds = static_cast<std::time_t>(timestampNanos / 1000000000ULL);
+    std::uint64_t remainingNanos = timestampNanos % 1000000000ULL;
+    std::tm tm_struct;
+    localtime_r(&seconds, &tm_struct);
+    char buffer[80];
+    std::strftime(buffer, sizeof(buffer), "%F %T", &tm_struct);
+    std::ostringstream oss;
+    oss << buffer << "." << std::setw(9) << std::setfill('0') << remainingNanos;
+    return oss.str();
+  }
+
+  inline std::string TimepointToLocalString(Timepoint timepointNanos) {
+    return TimestampToLocalString(TimepointToNanoseconds(timepointNanos));
+  }
+
+  [[nodiscard]] inline long currentEpochNanos() {
+    return std::chrono::duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
+  }
+
+  [[nodiscard]] inline std::string epochNanosToStringUtc(std::int64_t epochNanos) {
+    return TimestampToUtcString(epochNanos);
+  }
+
+}

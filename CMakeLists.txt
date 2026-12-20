@@ -9,7 +9,7 @@ project(
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-
+set(CMAKE_VERBOSE_MAKEFILE ON)
 
 # Point CMake to your custom Boost installation
 # Use CMAKE_PREFIX_PATH or BOOST_ROOT as hints for find_package
